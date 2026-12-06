@@ -94,15 +94,19 @@ case "$*" in
   *ipinfo.io*) printf '%s' "$TEST_IPINFO" ;;
   *peeringdb.com*) printf '%s' "$TEST_PEERING" ;;
   *stat.ripe.net*) if [ "$(cat)" = "$TEST_EXIT_IP" ]; then printf '%s' "$TEST_RIPE"; fi ;;
+  *speed.cloudflare.com/meta*) printf '%s' "${TEST_CF_META:-}" ;;
+  *api.db-ip.com/v2/free/self*) printf '%s' "${TEST_DBIP:-}" ;;
   *claude.ai*|*api.anthropic.com*) printf '200' ;;
 esac''')
         self.stub("python3", 'printf "RESULT:%s\n" "$TEST_EXIT_IP"')
 
-    def run_ip_audit(self, command, addr, when, country="US", ipapi=None, ipinfo=None, networks=(), *, app=False, route=None):
+    def run_ip_audit(self, command, addr, when, country="US", ipapi=None, ipinfo=None, networks=(), *, app=False, route=None, cf_meta=None, dbip=None):
         env = dict(self.env, TEST_EXIT_IP=addr, TEST_EPOCH=str(when), TEST_EXIT_COUNTRY=country, TZ="UTC",
                    TEST_IPAPI=json.dumps(ipapi), TEST_IPINFO=json.dumps(ipinfo),
                    TEST_PEERING=json.dumps({"data": list(networks)}),
                    TEST_RIPE=json.dumps(route),
+                   TEST_CF_META=json.dumps(cf_meta) if cf_meta is not None else "",
+                   TEST_DBIP=json.dumps(dbip) if dbip is not None else "",
                    CLAUDE_SWITCHER_IP_COMPARISON="1" if app else "0")
         return subprocess.run(["/bin/bash", str(self.core), command], env=env,
                               text=True, capture_output=True, timeout=10)
@@ -546,6 +550,90 @@ esac''')
             payload = b"".join(archive.read(name) for name in names)
         for secret in (b"192.0.2.1", b"203.0.113.10", b"Bearer", b"token", b"session", b"cookie", b"secret"):
             self.assertNotIn(secret, payload)
+
+    def test_subcity_enrichment_haversine_distance_and_cooldown_advice(self):
+        self.prepare_ip_timeline()
+        self.stub("readlink", "echo /var/db/timezone/zoneinfo/Asia/Tokyo")
+        self.stub("defaults", '''if [[ "$*" == *AppleLocale* ]]; then echo ja_JP; else printf '(\\n    en-US,\\n)'; fi''')
+        (self.base / "config.env").write_text(
+            'PROXY_MODE="sing-box"\nCOUNTRY_TARGET="JP"\nTZ_TARGET="Asia/Tokyo"\nLOCALE_TARGET="ja_JP"\n',
+            encoding="utf-8",
+        )
+        start = 1_767_225_600
+        tokyo_a, tokyo_b, osaka, seoul = "203.0.113.10", "203.0.113.11", "198.51.100.20", "192.0.2.88"
+        isp = [{"asn": 2516, "info_types": ["NSP"]}]
+
+        # 1. Initial sample in Tokyo: deduplicates Tokyo/Tokyo and enriches Chiyoda City + postal + coords.
+        r1 = self.run_ip_audit(
+            "checkdetail", tokyo_a, start, country="JP",
+            ipapi=dict(ip=tokyo_a, network="203.0.113.0/24", asn="AS2516", org="KDDI CORPORATION",
+                       country_code="JP", region="Tokyo", city="Tokyo"),
+            cf_meta=dict(clientIp=tokyo_a, country="JP", region="Tokyo", city="Tokyo",
+                         postalCode="101-8656", latitude="35.6895", longitude="139.6917"),
+            dbip=dict(ipAddress=tokyo_a, countryCode="JP", stateProv="Tokyo", city="Chiyoda City"),
+            networks=isp, app=True,
+        )
+        self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+
+        # 2. Same-ward PPPoE redial (< 1 km, same ASN) -> no cooldown needed.
+        r2 = self.run_ip_audit(
+            "checkdetail", tokyo_b, start + 60, country="JP",
+            ipapi=dict(ip=tokyo_b, network="203.0.113.0/24", asn="AS2516", org="KDDI CORPORATION",
+                       country_code="JP", region="Tokyo", city="Tokyo"),
+            cf_meta=dict(clientIp=tokyo_b, country="JP", region="Tokyo", city="Tokyo",
+                         postalCode="101-8656", latitude="35.6910", longitude="139.6930"),
+            dbip=dict(ipAddress=tokyo_b, countryCode="JP", stateProv="Tokyo", city="Chiyoda City"),
+            networks=isp, app=True,
+        )
+        ev_local = self.ip_event(r2.stdout)
+        loc_field = next(f for f in ev_local["fields"] if f["key"] == "location")
+        self.assertEqual(loc_field["before"], "JP / Tokyo / Chiyoda City (〒101-8656)")
+        self.assertEqual(loc_field["after"], "JP / Tokyo / Chiyoda City (〒101-8656)")
+        self.assertEqual(loc_field["status"], "same")
+        self.assertEqual(ev_local["distance"], "< 1 km（同街区/同局端）")
+        self.assertEqual(ev_local["advice"]["level"], "ok")
+        self.assertIn("无需关闭等待", ev_local["advice"]["title"])
+
+        # 3. Tokyo -> Osaka (~397 km): recommends 2h cooldown, then clears to ok after 2h elapsed.
+        osaka_ipapi = dict(ip=osaka, network="198.51.100.0/24", asn="AS2516", org="KDDI CORPORATION",
+                           country_code="JP", region="Osaka", city="Osaka",
+                           postal="530-0001", latitude=34.6937, longitude=135.5023)
+        r3 = self.run_ip_audit("checkdetail", osaka, start + 120, country="JP",
+                               ipapi=osaka_ipapi, networks=isp, app=True)
+        ev_osaka = self.ip_event(r3.stdout)
+        self.assertRegex(ev_osaka["distance"], r"^约 39[5-9] km$")
+        self.assertEqual(ev_osaka["advice"]["level"], "medium")
+        self.assertIn("建议关闭静置 2 小时", ev_osaka["advice"]["title"])
+
+        r3_after_10m = self.run_ip_audit("checkdetail", osaka, start + 120 + 600, country="JP",
+                                         ipapi=osaka_ipapi, networks=isp, app=True)
+        self.assertIn("1 小时 50 分钟", self.ip_event(r3_after_10m.stdout)["advice"]["detail"])
+
+        r3_after_2h = self.run_ip_audit("checkdetail", osaka, start + 120 + 7500, country="JP",
+                                        ipapi=osaka_ipapi, networks=isp, app=True)
+        ev_cooled = self.ip_event(r3_after_2h.stdout)
+        self.assertEqual(ev_cooled["advice"]["level"], "ok")
+        self.assertIn("已满 2 小时静置", ev_cooled["advice"]["title"])
+
+        # 4. Cross-country Osaka -> Seoul -> high risk 8-12h recommendation.
+        r4 = self.run_ip_audit(
+            "checkdetail", seoul, start + 8000, country="KR",
+            ipapi=dict(ip=seoul, network="192.0.2.0/24", asn="AS4766", org="Korea Telecom",
+                       country_code="KR", region="Seoul", city="Seoul", latitude=37.5665, longitude=126.9780),
+            app=True,
+        )
+        ev_kr = self.ip_event(r4.stdout)
+        self.assertEqual(ev_kr["advice"]["level"], "high")
+        self.assertIn("8–12 小时", ev_kr["advice"]["title"])
+
+        # 5. Coordinates, postal codes, and districts must never enter client.log or diagnostics export.
+        exported = Path(self.tmp.name) / "geo-diag.zip"
+        self.assertEqual(self.support("export-diagnostics", str(exported)).returncode, 0)
+        log_bytes = (self.home / "Library/Logs/claude-switcher/client.log").read_bytes()
+        with zipfile.ZipFile(exported) as archive:
+            diag_bytes = b"".join(archive.read(name) for name in archive.namelist())
+        for private_val in (b"101-8656", b"530-0001", b"Chiyoda", b"35.6895", b"139.6917"):
+            self.assertNotIn(private_val, log_bytes + diag_bytes)
 
 
 if __name__ == "__main__":

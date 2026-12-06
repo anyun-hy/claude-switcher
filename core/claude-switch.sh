@@ -520,6 +520,7 @@ import datetime
 import fcntl
 import ipaddress
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -580,11 +581,46 @@ def country_code(value):
     return value if isinstance(value, str) and re.fullmatch(r"[A-Z]{2}", value) and value not in ("XX", "ZZ") else ""
 
 
+def postal_code(value):
+    if isinstance(value, int):
+        value = str(value)
+    if isinstance(value, str):
+        text = value.strip()
+        if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 -]{1,14}[A-Za-z0-9]", text):
+            return text
+    return ""
+
+
+def parse_coords(lat, lon):
+    if isinstance(lat, bool) or isinstance(lon, bool) or lat is None or lon is None:
+        return None
+    try:
+        f_lat, f_lon = float(lat), float(lon)
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(f_lat) and math.isfinite(f_lon)):
+        return None
+    if not (-90.0 <= f_lat <= 90.0 and -180.0 <= f_lon <= 180.0):
+        return None
+    if abs(f_lat) < 1e-4 and abs(f_lon) < 1e-4:
+        return None
+    return round(f_lat, 4), round(f_lon, 4)
+
+
 def clean_ip_profile(address, raw):
     profile = {}
     country = country_code(raw.get("country"))
     if country:
-        profile.update(country=country, region=profile_text(raw.get("region")), city=profile_text(raw.get("city")))
+        region = profile_text(raw.get("region"))
+        city = profile_text(raw.get("city"))
+        district = profile_text(raw.get("district"))[:60]
+        if district and district.casefold() in {region.casefold(), city.casefold()}:
+            district = ""
+        profile.update(country=country, region=region, city=city,
+                       district=district, postal=postal_code(raw.get("postal")))
+        coords = parse_coords(raw.get("lat"), raw.get("lon"))
+        if coords is not None:
+            profile["lat"], profile["lon"] = coords
     asn = raw.get("asn")
     if isinstance(asn, str) and re.fullmatch(r"AS[1-9][0-9]{0,9}", asn) and int(asn[2:]) <= 4294967295:
         profile.update(asn=asn, org=profile_text(raw.get("org")), type=profile_text(raw.get("type")))
@@ -600,7 +636,7 @@ def clean_ip_profile(address, raw):
                 profile[key] = str(network)
         except ValueError:
             pass
-    return {key: value for key, value in profile.items() if value}
+    return {key: value for key, value in profile.items() if value is not None and value != ""}
 
 
 def normalize_asn(value):
@@ -639,6 +675,10 @@ def parse_egress_profile(source=""):
     country = None
     region = None
     city = None
+    district = None
+    postal = None
+    lat = None
+    lon = None
 
     if source == "ipwho.is":
         conn = body.get("connection")
@@ -649,6 +689,9 @@ def parse_egress_profile(source=""):
             country = body.get("country_code") or body.get("country")
             region = body.get("region")
             city = body.get("city")
+            postal = body.get("postal")
+            lat = body.get("latitude")
+            lon = body.get("longitude")
     elif source == "ip.sb":
         asn = normalize_asn(body.get("asn"))
         org = profile_text(body.get("asn_organization") or body.get("organization") or body.get("isp"))
@@ -656,6 +699,9 @@ def parse_egress_profile(source=""):
             country = body.get("country_code") or body.get("country")
             region = body.get("region")
             city = body.get("city")
+            postal = body.get("postal_code") or body.get("postal")
+            lat = body.get("latitude")
+            lon = body.get("longitude")
     else:
         if not ip_verified:
             return
@@ -669,16 +715,34 @@ def parse_egress_profile(source=""):
         country = body.get("country_code") or body.get("country")
         region = body.get("region")
         city = body.get("city")
+        district = body.get("district")
+        postal = body.get("postal")
+        loc_text = body.get("loc")
+        if isinstance(loc_text, str) and "," in loc_text:
+            lat_part, lon_part = loc_text.split(",", 1)
+            lat, lon = lat_part.strip(), lon_part.strip()
+        else:
+            lat = body.get("latitude")
+            lon = body.get("longitude")
 
     if not ip_verified and not asn:
         return
     profile = clean_ip_profile(address, {
         "asn": asn, "org": org, "prefix": prefix,
         "country": country, "region": region, "city": city,
+        "district": district, "postal": postal, "lat": lat, "lon": lon,
     })
     if profile:
         print(profile.get("asn", ""))
         print(json.dumps(profile, ensure_ascii=False))
+
+
+def read_optional_fd_json(fd_num):
+    try:
+        with os.fdopen(fd_num, encoding="utf-8", errors="replace") as sample:
+            return json_object(sample.read(16384))
+    except OSError:
+        return {}
 
 
 def describe_egress_profile():
@@ -686,8 +750,51 @@ def describe_egress_profile():
         address = parse_address(sample.readline(80).strip())
         profile = json_object(sample.readline(4096))
         networks = json_object(sample.read(16384)).get("data")
-    with os.fdopen(4, encoding="utf-8", errors="replace") as sample:
-        route = json_object(sample.read(16384))
+    route = read_optional_fd_json(4)
+    cf_meta = read_optional_fd_json(5)
+    dbip = read_optional_fd_json(6)
+
+    if address is not None:
+        # Align coordinates and postal code with Cloudflare's own edge GeoIP when verified for the same IP.
+        if parse_address(cf_meta.get("clientIp")) == address:
+            cf_country = country_code(cf_meta.get("country"))
+            if cf_country and (not profile.get("country") or profile["country"] == cf_country):
+                cf_region = profile_text(cf_meta.get("region"))
+                region_ok = (not cf_region or not profile.get("region")
+                             or cf_region.casefold() == profile["region"].casefold())
+                merged = dict(profile, country=cf_country)
+                if not merged.get("region") and cf_region:
+                    merged["region"] = cf_region
+                cf_city = profile_text(cf_meta.get("city"))
+                if not merged.get("city") and cf_city:
+                    merged["city"] = cf_city
+                if region_ok:
+                    cf_postal = postal_code(cf_meta.get("postalCode"))
+                    if cf_postal:
+                        merged["postal"] = cf_postal
+                    cf_coords = parse_coords(cf_meta.get("latitude"), cf_meta.get("longitude"))
+                    if cf_coords is not None:
+                        merged["lat"], merged["lon"] = cf_coords
+                profile = clean_ip_profile(address, merged)
+
+        # Enrich Tokyo-style ward/district names (e.g. Chiyoda City) when DB-IP agrees on IP & country/region.
+        if parse_address(dbip.get("ipAddress")) == address:
+            db_country = country_code(dbip.get("countryCode"))
+            if db_country and (not profile.get("country") or profile["country"] == db_country):
+                db_state = profile_text(dbip.get("stateProv"))
+                db_city = profile_text(dbip.get("city"))
+                state_ok = (not db_state or not profile.get("region")
+                            or db_state.casefold() == profile["region"].casefold())
+                if state_ok and db_city:
+                    merged = dict(profile, country=db_country)
+                    if not merged.get("region") and db_state:
+                        merged["region"] = db_state
+                    if not merged.get("city"):
+                        merged["city"] = db_city
+                    elif db_city.casefold() not in {merged.get("region", "").casefold(),
+                                                    merged.get("city", "").casefold()}:
+                        merged["district"] = db_city
+                    profile = clean_ip_profile(address, merged)
     number = profile.get("asn", "")[2:]
     route_data = route.get("data")
     if (number and address is not None and route.get("status") == "ok" and isinstance(route_data, dict)
@@ -745,7 +852,12 @@ def merged_ip_profile(previous, current):
     # An unavailable lookup must not erase a useful sample for the same IP.
     # Discard dependent fields when their new parent value differs.
     prior = previous.copy()
-    for key, dependent in (("country", ("region", "city")), ("region", ("city",)), ("asn", ("org", "type", "bgp_prefix"))):
+    for key, dependent in (
+        ("country", ("region", "city", "district", "postal", "lat", "lon")),
+        ("region", ("city", "district", "postal", "lat", "lon")),
+        ("city", ("district", "postal", "lat", "lon")),
+        ("asn", ("org", "type", "bgp_prefix")),
+    ):
         if current.get(key) and prior.get(key) != current[key]:
             for field in dependent:
                 prior.pop(field, None)
@@ -753,8 +865,19 @@ def merged_ip_profile(previous, current):
 
 
 def ip_location(profile, show_profile):
-    keys = ("country", "region", "city") if show_profile else ("country",)
-    return " / ".join(filter(None, (profile.get(key) for key in keys)))
+    if not show_profile:
+        return profile.get("country", "")
+    parts = []
+    for key in ("country", "region", "city", "district"):
+        val = profile.get(key, "")
+        if val and all(val.casefold() != existing.casefold() for existing in parts):
+            parts.append(val)
+    text = " / ".join(parts)
+    postal = profile.get("postal", "")
+    if text and postal:
+        prefix = "〒" if profile.get("country") == "JP" else ""
+        text = f"{text} ({prefix}{postal})"
+    return text
 
 
 def ip_prefix(profile):
@@ -793,8 +916,144 @@ def ip_location_comparisons(before, after, show_profile):
         region = compare_ip_values(before.get("region"), after.get("region"))
         results.append(("地区", region))
         if region != "changed":
-            results.append(("城市", compare_ip_values(before.get("city"), after.get("city"))))
+            city = compare_ip_values(before.get("city"), after.get("city"))
+            results.append(("城市", city))
+            if city == "same" and (before.get("district") or after.get("district")
+                                   or before.get("postal") or after.get("postal")):
+                district_cmp = compare_ip_values(before.get("district"), after.get("district"))
+                postal_cmp = compare_ip_values(before.get("postal"), after.get("postal"))
+                if "changed" in (district_cmp, postal_cmp):
+                    results.append(("区县", "changed"))
+                elif "same" in (district_cmp, postal_cmp):
+                    results.append(("区县", "same"))
     return results
+
+
+def haversine_km(lat1, lon1, lat2, lon2):
+    r = 6371.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lon2 - lon1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * r * math.asin(min(1.0, math.sqrt(a)))
+
+
+def format_wait_duration(minutes):
+    minutes = max(0, int(minutes))
+    if minutes < 60:
+        return f"{max(1, minutes) if minutes else 0} 分钟" if minutes else "不足 1 分钟"
+    hours, rem = divmod(minutes, 60)
+    return f"{hours} 小时" if rem == 0 else f"{hours} 小时 {rem} 分钟"
+
+
+def assess_travel_cooldown(before, after, show_profile, country_status, changed_location,
+                           prefix_status, asn_status, elapsed_seconds):
+    km = None
+    if show_profile:
+        c1 = parse_coords(before.get("lat"), before.get("lon"))
+        c2 = parse_coords(after.get("lat"), after.get("lon"))
+        if c1 is not None and c2 is not None:
+            km = haversine_km(c1[0], c1[1], c2[0], c2[1])
+
+    distance = None
+    if km is not None:
+        if km < 1.0:
+            same_subarea = bool((before.get("postal") and before.get("postal") == after.get("postal"))
+                                or (before.get("district") and before.get("district") == after.get("district")))
+            distance = "< 1 km（同街区/同局端）" if same_subarea else "< 1 km（同城局端范围）"
+        elif km < 10.0:
+            distance = f"约 {km:.1f} km"
+        else:
+            distance = f"约 {round(km)} km"
+    elif show_profile:
+        distance = "跨国跳变（旧记录无坐标）" if country_status == "changed" else "待下次变化确认（旧记录无坐标）"
+
+    elapsed_min = max(0, int(elapsed_seconds) // 60)
+
+    if country_status == "changed":
+        target_min = 8 * 60
+        dist_tag = f"（约 {round(km)} km）" if km is not None and km >= 1 else ""
+        if elapsed_min < target_min:
+            remain = format_wait_duration(target_min - elapsed_min)
+            passed = format_wait_duration(elapsed_min)
+            advice = {
+                "level": "high",
+                "title": f"跨国跳变{dist_tag} · 建议切回原国或静置 8–12 小时",
+                "detail": f"优先切回原国家节点；若确需换国，建议关闭 Claude 再等待约 {remain}（已过 {passed}）并重设地区。",
+            }
+        else:
+            passed = format_wait_duration(elapsed_min)
+            advice = {
+                "level": "medium",
+                "title": f"跨国跳变{dist_tag} · 已静置满 8 小时",
+                "detail": f"距变动已过 {passed}；若确需使用新国家节点，请确认已运行「重设地区」同步时区与语言。",
+            }
+        return distance, advice
+
+    if km is not None and km > 150.0:
+        if km > 1000.0:
+            hours = min(8, max(5, math.ceil(km / 400.0)))
+            risk_level = "high"
+        else:
+            hours = min(5, max(2, math.ceil(km / 200.0)))
+            risk_level = "medium"
+        target_min = hours * 60
+        if elapsed_min < target_min:
+            remain = format_wait_duration(target_min - elapsed_min)
+            passed = format_wait_duration(elapsed_min)
+            advice = {
+                "level": risk_level,
+                "title": f"跨城约 {round(km)} km · 建议关闭静置 {hours} 小时",
+                "detail": f"物理距离跨度较大，建议退出 Claude 再等待约 {remain}（已过 {passed}），或切回原城市节点。",
+            }
+        else:
+            passed = format_wait_duration(elapsed_min)
+            advice = {
+                "level": "ok",
+                "title": f"跨城约 {round(km)} km · 已满 {hours} 小时静置",
+                "detail": f"距上次变动已过 {passed}，已满足建议冷却时长，可正常使用。",
+            }
+        return distance, advice
+
+    needs_short_wait = (
+        (km is not None and 30.0 < km <= 150.0)
+        or asn_status == "changed"
+        or (km is None and show_profile and (changed_location in ("地区", "城市") or prefix_status == "changed"))
+    )
+    if needs_short_wait:
+        target_min = 60
+        if km is not None and km > 30.0:
+            tag = f"短途跨区（约 {round(km)} km）"
+        elif asn_status == "changed":
+            tag = "同城跨运营商"
+        else:
+            tag = f"{changed_location or '跨网段'}变动"
+        if elapsed_min < target_min:
+            remain = format_wait_duration(target_min - elapsed_min)
+            passed = format_wait_duration(elapsed_min)
+            advice = {
+                "level": "low",
+                "title": f"{tag} · 建议关闭静置 1 小时",
+                "detail": f"建议暂时关闭 Claude 再等待约 {remain}（已过 {passed}），让会话平稳过渡。",
+            }
+        else:
+            passed = format_wait_duration(elapsed_min)
+            advice = {
+                "level": "ok",
+                "title": f"{tag} · 已满 1 小时静置",
+                "detail": f"距上次变动已过 {passed}，已满足建议冷却时长，可正常使用。",
+            }
+        return distance, advice
+
+    dist_prefix = ""
+    if km is not None:
+        dist_prefix = "同城重拨（< 1 km）· " if km < 1.0 else f"同城重拨（约 {round(km)} km）· "
+    advice = {
+        "level": "ok",
+        "title": f"{dist_prefix}无需关闭等待",
+        "detail": "属同城同运营商正常宽带重拨范围，无需关机静置，可直接使用 Claude。",
+    }
+    return distance, advice
 
 
 def compare_ip_profiles(before, after, show_profile):
@@ -810,26 +1069,27 @@ def compare_ip_profiles(before, after, show_profile):
                       network + ip_location_comparisons(before, after, show_profile))
 
 
-def ip_comparison_event(previous_ip, before, current_ip, after, changed_at, show_profile):
+def ip_comparison_event(previous_ip, before, current_ip, after, changed_at, show_profile, elapsed_seconds=0):
     def field(key, old, new, status=None):
         return {"key": key, "before": old or None, "after": new or None,
                 "status": status or compare_ip_values(old, new)}
 
     fields = [field("ip", str(previous_ip), str(current_ip))]
     summary = []
+    prefix_status = "unknown"
     if show_profile:
         old, old_source = ip_prefix(before)
         new, new_source = ip_prefix(after)
-        status = compare_ip_values(old, new) if old_source == new_source else "unknown"
-        fields.append(field("prefix", ip_prefix_display(old, old_source), ip_prefix_display(new, new_source), status))
-        if status == "changed":
+        prefix_status = compare_ip_values(old, new) if old_source == new_source else "unknown"
+        fields.append(field("prefix", ip_prefix_display(old, old_source), ip_prefix_display(new, new_source), prefix_status))
+        if prefix_status == "changed":
             old_net = ipaddress.ip_network(old)
             new_net = ipaddress.ip_network(new)
             summary.append("网段变化" if old_net.overlaps(new_net) else "跨网段")
         elif old_source and new_source and old_source != new_source:
             summary.append("网段来源不同")
         else:
-            summary.append("同网段换 IP" if status == "same" else "网段未确认")
+            summary.append("同网段换 IP" if prefix_status == "same" else "网段未确认")
 
     locations = ip_location_comparisons(before, after, show_profile)
     changed_location = next((label for label, status in locations if status == "changed"), "")
@@ -841,13 +1101,23 @@ def ip_comparison_event(previous_ip, before, current_ip, after, changed_at, show
         summary.append("国家相同" if locations[0][1] == "same" else "归属地未确认")
     fields.append(field("location", ip_location(before, show_profile), ip_location(after, show_profile), location_status))
 
+    asn_status = "unknown"
     if show_profile:
         asn = field("asn", before.get("asn"), after.get("asn"))
+        asn_status = asn["status"]
         fields.append(asn)
         fields.extend(field(key, before.get(key), after.get(key)) for key in ("org", "type"))
         if asn["status"] == "changed":
             summary.append("ASN 变化")
-    return {"changedAt": changed_at, "summary": " · ".join(summary), "fields": fields}
+
+    distance, advice = assess_travel_cooldown(
+        before, after, show_profile, locations[0][1], changed_location,
+        prefix_status, asn_status, elapsed_seconds,
+    )
+    event = {"changedAt": changed_at, "summary": " · ".join(summary), "fields": fields, "advice": advice}
+    if distance is not None:
+        event["distance"] = distance
+    return event
 
 
 def observe_ip(now, mode):
@@ -865,8 +1135,9 @@ def observe_ip(now, mode):
     if country:
         if profile.get("country") and profile["country"] != country:
             # Keep Cloudflare's country and discard the conflicting subregion,
-            # including any earlier city/region for the same address.
-            profile.update(region="", city="")
+            # including any earlier city/region/coords for the same address.
+            for subkey in ("region", "city", "district", "postal", "lat", "lon"):
+                profile.pop(subkey, None)
         profile["country"] = country
     base, _ = paths()
     history, baseline = base / "iphistory.log", base / "lastip"
@@ -925,7 +1196,8 @@ def observe_ip(now, mode):
         if mode != "summary":
             show_profile = mode == "detail"
             if os.environ.get("CLAUDE_SWITCHER_IP_COMPARISON") == "1":
-                event = ip_comparison_event(previous_ip, old_profile, current, profile, changed_at, show_profile)
+                event = ip_comparison_event(previous_ip, old_profile, current, profile,
+                                            changed_at, show_profile, max(0, now - timestamp))
                 print(warning)
                 print("#IP变化=" + json.dumps(event, ensure_ascii=False, separators=(",", ":")))
                 return
@@ -2554,12 +2826,35 @@ egress_profile() {
         return 0
     fi
     asn=${record%%$'\n'*}
-    if [[ "$asn" =~ ^AS([0-9]+)$ ]]; then
+    local enrich_dir="" cf_meta="" dbip="" pid_pdb="" pid_ripe="" pid_cf="" pid_dbip=""
+    enrich_dir=$(mktemp -d "${TMPDIR:-/tmp}/claude-egress.XXXXXXXX" 2>/dev/null) || enrich_dir=""
+    if [ -n "$enrich_dir" ]; then
+        if [[ "$asn" =~ ^AS([0-9]+)$ ]]; then
+            (egress_profile_fetch "https://www.peeringdb.com/api/net?asn=${BASH_REMATCH[1]}&fields=asn,info_type,info_types" >"$enrich_dir/pdb" 2>/dev/null || true) &
+            pid_pdb=$!
+            (printf '%s' "$address" | egress_profile_fetch --get --data-urlencode 'resource@-' 'https://stat.ripe.net/data/network-info/data.json' >"$enrich_dir/ripe" 2>/dev/null || true) &
+            pid_ripe=$!
+        fi
+        (egress_profile_fetch -A 'Mozilla/5.0' -H 'Referer: https://speed.cloudflare.com/' 'https://speed.cloudflare.com/meta' >"$enrich_dir/cf" 2>/dev/null || true) &
+        pid_cf=$!
+        (egress_profile_fetch 'https://api.db-ip.com/v2/free/self' >"$enrich_dir/dbip" 2>/dev/null || true) &
+        pid_dbip=$!
+        for p in $pid_pdb $pid_ripe $pid_cf $pid_dbip; do
+            [ -n "$p" ] && wait "$p" 2>/dev/null
+        done
+        [ -f "$enrich_dir/pdb" ] && registered=$(cat "$enrich_dir/pdb")
+        [ -f "$enrich_dir/ripe" ] && route=$(cat "$enrich_dir/ripe")
+        [ -f "$enrich_dir/cf" ] && cf_meta=$(cat "$enrich_dir/cf")
+        [ -f "$enrich_dir/dbip" ] && dbip=$(cat "$enrich_dir/dbip")
+        rm -rf "$enrich_dir"
+    elif [[ "$asn" =~ ^AS([0-9]+)$ ]]; then
         registered=$(egress_profile_fetch "https://www.peeringdb.com/api/net?asn=${BASH_REMATCH[1]}&fields=asn,info_type,info_types") || registered=""
         route=$(printf '%s' "$address" | egress_profile_fetch --get --data-urlencode 'resource@-' \
             'https://stat.ripe.net/data/network-info/data.json') || route=""
     fi
-    "$0" _support describe-egress-profile 3<<<"$address"$'\n'"${record#*$'\n'}"$'\n'"$registered" 4<<<"$route"
+    "$0" _support describe-egress-profile \
+        3<<<"$address"$'\n'"${record#*$'\n'}"$'\n'"$registered" \
+        4<<<"$route" 5<<<"$cf_meta" 6<<<"$dbip"
 }
 
 # ---------- 安全检查 ----------

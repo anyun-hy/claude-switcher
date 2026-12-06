@@ -77,9 +77,38 @@ struct IPChange: Decodable {
         var id: Key { key }
     }
 
+    struct Advice: Decodable {
+        enum Level: String, Decodable {
+            case ok, low, medium, high
+
+            var color: Color {
+                switch self {
+                case .ok: return ClaudeTheme.success
+                case .low, .medium: return ClaudeTheme.warning
+                case .high: return ClaudeTheme.error
+                }
+            }
+
+            var symbol: String {
+                switch self {
+                case .ok: return "checkmark.shield.fill"
+                case .low: return "clock.badge.exclamationmark"
+                case .medium: return "hourglass"
+                case .high: return "exclamationmark.octagon.fill"
+                }
+            }
+        }
+
+        let level: Level
+        let title: String
+        let detail: String
+    }
+
     let changedAt: String
     let summary: String
     let fields: [Field]
+    let distance: String?
+    let advice: Advice?
 
     var hasValidFields: Bool {
         let keys = fields.map(\.key)
@@ -1633,6 +1662,7 @@ extension RowState {
 struct IPChangeSummary: View {
     let summary: String
     var changedAt: String? = nil
+    var advice: IPChange.Advice? = nil
     @Binding var isShowingDetails: Bool
 
     var body: some View {
@@ -1649,6 +1679,15 @@ struct IPChangeSummary: View {
                 Text(displayText)
                     .font(.caption)
                     .foregroundColor(ClaudeTheme.muted)
+                if let advice {
+                    HStack(spacing: 5) {
+                        Image(systemName: advice.level.symbol)
+                            .font(.system(size: 10.5, weight: .semibold))
+                        Text(advice.title)
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .foregroundColor(advice.level.color)
+                }
             }
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -1691,6 +1730,27 @@ struct IPChangeDetails: View {
                 ClaudeIconButton(systemName: "xmark", help: "关闭出口 IP 对比", action: close)
             }
             if let change {
+                if let advice = change.advice {
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            Image(systemName: advice.level.symbol)
+                                .font(.system(size: 11.5, weight: .semibold))
+                            Text(advice.title)
+                                .font(.system(size: 12, weight: .semibold))
+                        }
+                        .foregroundColor(advice.level.color)
+                        Text(advice.detail)
+                            .font(.system(size: 11))
+                            .foregroundColor(ClaudeTheme.muted)
+                            .lineSpacing(2)
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(advice.level.color.opacity(0.09))
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(advice.level.color.opacity(0.28)))
+                }
                 ForEach(change.fields) { field in
                     Divider().overlay(ClaudeTheme.divider)
                     VStack(alignment: .leading, spacing: 4) {
@@ -1703,6 +1763,22 @@ struct IPChangeDetails: View {
                         }
                         value(field.before, field: field, current: false)
                         value(field.after, field: field, current: true, timeLabel: field.key == .ip ? change.changedAt : nil)
+                        if field.key == .location, let distance = change.distance, !distance.isEmpty {
+                            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                Text("距离")
+                                    .font(.caption2)
+                                    .foregroundColor(ClaudeTheme.muted)
+                                    .frame(width: 36, alignment: .leading)
+                                    .accessibilityHidden(true)
+                                Text(distance)
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundColor(ClaudeTheme.ink)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                                    .textSelection(.enabled)
+                                    .accessibilityLabel("估算距离 \(distance)")
+                            }
+                        }
                     }
                 }
             } else if let legacyDetail {
@@ -1902,7 +1978,8 @@ struct ContentView: View {
             ForEach(Array(vm.rows.enumerated()), id: \.element.id) { index, row in
                 if row.name == IPChange.rowName, row.state == .warn,
                    let summary = vm.ipChange?.summary ?? legacyIPComparison.map({ $0.components(separatedBy: "\n").first ?? $0 }) {
-                    IPChangeSummary(summary: summary, changedAt: vm.ipChange?.changedAt, isShowingDetails: $vm.showIPComparison)
+                    IPChangeSummary(summary: summary, changedAt: vm.ipChange?.changedAt,
+                                    advice: vm.ipChange?.advice, isShowingDetails: $vm.showIPComparison)
                 } else {
                     HStack(spacing: 12) {
                         Image(systemName: row.icon)

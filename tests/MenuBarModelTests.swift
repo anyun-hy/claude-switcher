@@ -487,6 +487,23 @@ struct MenuBarModelTests {
                 let panel = NSHostingView(rootView: IPChangeDetails(change: change, legacyDetail: nil, close: {}).frame(width: 292))
                 try expect(panel.fittingSize.width <= 292 && panel.fittingSize.height > 160,
                            "对比详情需完整排进原有右栏宽度")
+                var enrichedComparison = comparison
+                enrichedComparison["distance"] = "约 397 km"
+                enrichedComparison["advice"] = [
+                    "level": "medium",
+                    "title": "跨城约 397 km · 建议关闭静置 2 小时",
+                    "detail": "物理距离跨度较大，建议退出 Claude 再等待约 1 小时 50 分钟（已过 10 分钟），或切回原城市节点。",
+                ]
+                let enrichedData = try JSONSerialization.data(withJSONObject: enrichedComparison)
+                try f.audit(warning)
+                let baseAudit = try String(contentsOf: f.root.appendingPathComponent("audit"), encoding: .utf8)
+                try f.write("audit", baseAudit + IPChange.outputPrefix + String(decoding: enrichedData, as: UTF8.self) + "\n")
+                vm.refresh(); try f.idle(vm)
+                guard let enrichedChange = vm.ipChange else { throw TestFailure(description: "未识别含距离建议的出口对比") }
+                try expect(enrichedChange.distance == "约 397 km" && enrichedChange.advice?.level == .medium,
+                           "应解析估算距离与静置建议")
+                let enrichedPanel = NSHostingView(rootView: IPChangeDetails(change: enrichedChange, legacyDetail: nil, close: {}).frame(width: 292))
+                try expect(enrichedPanel.fittingSize.width <= 292, "含静置建议的对比卡片不能超出右栏宽度")
                 for dark in [false, true] {
                     try render(ContentView(vm: vm).frame(width: 860, height: 900),
                                name: "dashboard-ip-comparison-\(dark ? "dark" : "light")",
