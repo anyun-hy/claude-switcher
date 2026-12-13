@@ -84,7 +84,7 @@ fi
         return ""
 
     def test_switches_mode(self):
-        for mode in ("shadowrocket", "sing-box", "flclash", "bettbox", "tag", "auto", "clash-verge"):
+        for mode in ("shadowrocket", "sing-box", "flclash", "clash-party", "bettbox", "tag", "auto", "clash-verge"):
             result = self.run_set(mode)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(self.current_mode(), mode)
@@ -134,6 +134,8 @@ fi
         for mode, path in (
             ("flclash", "/Applications/FlClash.app/Contents/Resources/FlClashCore"),
             ("bettbox", "/Applications/Bettbox.app/Contents/Resources/BettboxCore"),
+            ("clash-party", "/Applications/Clash Party.app/Contents/Resources/sidecar/mihomo"),
+            ("clash-party", "/Applications/Mihomo Party.app/Contents/Resources/sidecar/mihomo-alpha"),
             ("clashx", "/Applications/ClashX Pro.app/Contents/MacOS/ClashX"),
             ("clashx", "/Applications/ClashX Meta.app/Contents/MacOS/ClashX"),
             ("clash-verge", "/Applications/Clash Verge.app/Contents/MacOS/verge-mihomo-alpha"),
@@ -187,13 +189,40 @@ fi
         self.assertIn("bettbox", install)
         self.assertIn("/Applications/Bettbox.app", install)
 
-    def test_other_client_detection_includes_bettbox_and_clashx_variants(self):
+    def test_clash_party_sidecar_keeps_guard_online_and_ignores_root_helper(self):
+        script = self.install_guard("clash-party")
+        self.processes((300, 0, "/Applications/Clash Party.app/Contents/Resources/sidecar/mihomo"),
+                       (301, 502, DESKTOP))
+        run = self.run_guard(script)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertFalse(self.signals.exists(),
+                         "Clash Party sidecar mihomo 在线时保镖不得误杀 Claude")
+
+        # 退出客户端后常驻 party.mihomo.helper 仍在,保镖不得误判内核在线
+        self.processes((300, 0, "/Library/PrivilegedHelperTools/party.mihomo.helper"),
+                       (301, 502, DESKTOP))
+        run2 = self.run_guard(script)
+        self.assertEqual(run2.returncode, 0, run2.stdout + run2.stderr)
+        self.assertEqual(self.signals.read_text(), "-TERM 301\n",
+                         "仅剩 party.mihomo.helper 时保镖必须判定离线并关闭 Claude")
+        self.assertFalse(self.unsafe_queries.exists())
+
+    def test_installer_and_ui_offer_clash_party(self):
+        install = (ROOT / "installer" / "安装.command").read_text(encoding="utf-8")
+        self.assertIn("clash-party", install)
+        self.assertIn("Library/Application Support/mihomo-party", install)
+        self.assertIn("/Applications/Clash Party.app", install)
+        swift = (ROOT / "app" / "main.swift").read_text(encoding="utf-8")
+        self.assertIn('("clash-party", "Clash Party")', swift)
+
+    def test_other_client_detection_includes_bettbox_clash_party_and_clashx_variants(self):
         self.processes((321, 0, TAG_EXE), (322, 502, "/usr/local/bin/BettboxCore"),
-                       (323, 502, "/Applications/ClashX Pro.app/Contents/MacOS/ClashX"))
+                       (323, 502, "/Applications/Clash Party.app/Contents/Resources/sidecar/mihomo"),
+                       (324, 502, "/Applications/ClashX Pro.app/Contents/MacOS/ClashX"))
         run = self.run_detect()
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertIn("alive=1\n", run.stdout)
-        self.assertIn("others=Bettbox/ClashX\n", run.stdout)
+        self.assertIn("others=Clash Party/Bettbox/ClashX\n", run.stdout)
 
     def test_bettbox_conflict_still_triggers_existing_guard_protection(self):
         script = self.install_guard("flclash")

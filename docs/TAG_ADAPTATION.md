@@ -1,6 +1,6 @@
 # TAG 适配与上游同步
 
-本仓库是 [anyun-hy/claude-switcher](https://github.com/anyun-hy/claude-switcher)，基于原作者 [YOURSJEYO/claude-switcher](https://github.com/YOURSJEYO/claude-switcher) 维护。本次集成的上游代码基线是 [`4b5afcaf122a297063b2f436dd1aad5975f6427d`](https://github.com/YOURSJEYO/claude-switcher/commit/4b5afcaf122a297063b2f436dd1aad5975f6427d)（`v1.10.0`）。保留原作者署名、Git 历史和上游随代码提供的 [AGPL-3.0-only 许可证](../LICENSE)。
+本仓库是 [anyun-hy/claude-switcher](https://github.com/anyun-hy/claude-switcher)，基于原作者 [YOURSJEYO/claude-switcher](https://github.com/YOURSJEYO/claude-switcher) 维护。本次集成的上游代码基线是 [`ad0d2da19d1d48043c1c9c0f4f4a27a946d342bd`](https://github.com/YOURSJEYO/claude-switcher/commit/ad0d2da19d1d48043c1c9c0f4f4a27a946d342bd)。保留原作者署名、Git 历史和上游随代码提供的 [AGPL-3.0-only 许可证](../LICENSE)。
 
 ## TAG 适配范围
 
@@ -22,6 +22,8 @@ macOS 核心的更新源固定为 **`anyun-hy/claude-switcher` 的 `main`**，�
 | Bettbox 支持 | 接入安装识别、客户端菜单、核心与保镖，以及本 fork 的保镖模式同步白名单和多客户端冲突检测；不套用其他客户端的规则改写。安装器继续保留原有 7=auto、8=tag，新增 9=bettbox。 |
 | 官方免费版本公告 | 保留上游的显式确认、持久化和手动复看，通过现有「关于」菜单和菜单栏访问；与工具箱等面板互斥，不替换现有主界面布局。 |
 | Windows 网络探测 | 接入空响应处理和有界重试；每次重试前重新检查代理路径，检查失效即停止。进程与 TUN 信号不能证明实际路由，仍存在检查与发包之间的时间窗口。 |
+| Clash Party 与有线网 IPv6 | 按本 fork 的 `libproc` 可执行路径标准识别 `/(Clash Party\|Mihomo Party)\.app/Contents/Resources/sidecar/mihomo*` 内核（排除常驻 root helper），纳入多客户端冲突检测与保镖同步白名单，安装器新增 `10) clash-party`；合入活跃有线/无线网络服务 IPv6 扫描与关闭逻辑。 |
+| macOS 空闲自动退出与 Windows 硬闸 | 合入 Claude 桌面版空闲自动退出（`关闭 / 5 / 10 / 30 分钟`，融入检查设置与菜单栏，保留既有工具箱与巡检结构），同步 Windows 端 UTF-8 解码修复、保镖加固与 `$BOUND_IP` 绑定出口 IP 硬闸。 |
 
 本地的保镖健康记录与历史事件分离、紧凑侧栏、Mac 网络重建和账号启动锁定均保留。集成验证使用假进程、假网络命令和隔离账号目录；Windows PowerShell 运行脚本与真实代理客户端行为仍需在对应环境验收。
 

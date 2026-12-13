@@ -79,6 +79,7 @@ proxy_processes() {
                 $2 == "/Applications/TAGv2.app/Contents/MacOS/mihomotag-serv" || \
                 $2 == "/Applications/TAGv2.app/Contents/MacOS/tagv2") mode = "tag"
             else if (name ~ /^verge-mihomo(-[[:alnum:]_.-]+)?$/) mode = "clash-verge"
+            else if ($2 ~ /\/(Clash Party|Mihomo Party)[.]app\/Contents\/Resources\/sidecar\/mihomo([^\/]*)?$/) mode = "clash-party"
             else if (name == "FlClashCore" || name == "FlClash") mode = "flclash"
             else if (name == "BettboxCore" || name == "Bettbox") mode = "bettbox"
             else if (name == "sing-box") mode = "sing-box"
@@ -112,7 +113,7 @@ fi
 # auto remains TUN-only. Other modes use the same executable inventory as core.
 if [ "$MODE" != "auto" ]; then
     case "$MODE" in
-        tag|clash-verge|flclash|bettbox|sing-box|clashx|surge) expected_mode="$MODE" ;;
+        tag|clash-verge|clash-party|flclash|bettbox|sing-box|clashx|surge) expected_mode="$MODE" ;;
         shadowrocket) expected_mode="" ;;
         *) expected_mode="clash-verge" ;;
     esac

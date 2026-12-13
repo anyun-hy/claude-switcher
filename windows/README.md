@@ -50,7 +50,7 @@ Windows 版启动时会静默检查 GitHub 最新 Release，有新版本时在�
 
 | 客户端 | `$PROXY_MODE` | 存活判定 | 说明 |
 |---|---|---|---|
-| Clash Verge | `clash-verge` | `verge-mihomo` 进程 + TUN | 按 Clash 模式自动配置规则（全局/直连跳过） |
+| Clash Verge | `clash-verge` | `verge-mihomo*` 进程 + TUN | 按 Clash 模式自动配置规则（全局/直连跳过） |
 | FlClash | `flclash` | `FlClashCore` / `FlClash` 进程 + TUN | 内核审查读取 `%APPDATA%\com.follow\clash\config.yaml` 的 `external-controller`；没有该地址时再探测 `127.0.0.1:9090` 和该进程自己的本机监听口。主窗口可填写本机端口，保存在 `flclash-controller.txt`。置顶规则仍需自行配置 |
 | sing-box | `sing-box` | `sing-box` 进程 + TUN | 置顶规则需自行配置 |
 | ClashX | `clashx` | `ClashX` 进程 + TUN | 置顶规则需自行配置 |
@@ -112,6 +112,23 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.claude-sw
 - **地区检查按 `$LOCALE_TARGET` 比较**：不再写死 `en-US`，而是比较 `[System.Globalization.CultureInfo]::CurrentCulture.Name` 与目标 locale，大小写不敏感；不一致时显示 `地区=fail:<当前>(期望<目标>)`。
 - **CN 拒绝**：出口国家为 `CN` 时 `set-region` 输出 `FAIL:出口国家为 CN,已中止`，不写入目标。
 - **不会每次检查自动跟随出口**：目标在安装或 `set-region` 时固定，避免节点切换时地区/时区来回变化；需要换区时显式运行 `set-region`。
+
+## 账号绑定出口 IP（出口IP 硬闸）
+
+「出口IP」默认只校验出口**国家**与 `$COUNTRY_TARGET` 一致。这会放过一种真实风控事故：出口从住宅 A 线换成同国家的 B 线（代理池、机房线、线路恢复切换），国家检查照样全绿，但账号侧看到的 IP 变了。`$BOUND_IP` 把这一项升级为**按账号绑定 IP 精确比对**的硬性检查：
+
+- **默认空（未绑定）**：保持按国家判定，老安装行为完全不变；该项仍是硬性检查，不可在检查设置里关闭。
+- **绑定后**：出口必须同时满足目标国家（`$COUNTRY_TARGET`）且 IP 恒等于 `$BOUND_IP`，同国家的其他线路也判定 `出口IP=fail:...(账号绑定IP <x>,出口已漂移)`，国家不符同样直接拦截；`fix` 的出口复验同样按双重条件判定。
+- **作用范围**：当前 `$BOUND_IP` 为本机安装级全局配置（A–D 共用同一绑定值；若不同槽位使用不同固定专线，切换专线后请同步运行 `set-bound-ip` 更新）。
+- **设置 / 更改 / 清除**（用户可自助维护，写回脚本头部配置行，自升级随用户配置保留）：
+  ```powershell
+  claude-switch.ps1 set-bound-ip 203.0.113.10   # 显式绑定公网单播 IPv4（不含前导零）
+  claude-switch.ps1 set-bound-ip auto           # 探测当前出口并绑定
+  claude-switch.ps1 set-bound-ip clear          # 清除绑定，退回按国家判定
+  claude-switch.ps1 get-bound-ip                # 只读查看当前绑定
+  ```
+  界面「工具 → 账号绑定出口 IP…」提供同一套操作。`auto` 在出口国家与 `$COUNTRY_TARGET` 不符、或代理路径失效（避免真实 IP 出网）时拒绝绑定；回环/内网/链路本地/CGNAT/`198.18.0.0/15` Fake-IP/组播及无参调用一律拒绝。写入失败自动回滚原文件。
+- **换线流程**：换到新的固定线路后先 `set-bound-ip auto`（或手动填新 IP），再跑 `checkdetail` 验证；绑定本身就是「出口恒定」这条不变量的机器可读声明。
 
 ## 检查设置、客户端日志与诊断导出
 
@@ -200,6 +217,7 @@ claude-switch.ps1 set-check-config '{"ipReputation":{"url":"https://your-provide
 - `cli-info`：只读检查 Claude Code CLI 路径、版本、安装方式、桌面版内置 CLI 和配置目录，不执行升级或卸载。
 - `open-safe <http(s)://链接>`：使用 Chrome / Chromium / Edge / Brave 的独立临时 profile，禁用扩展和非代理 UDP；窗口关闭后由独立清理进程删除 profile。代理/TUN 未就绪时拒绝打开。
 - `set-region`：换国家节点后重新适配出口地区，可能弹出一次 UAC。
+- `set-bound-ip`（「账号绑定出口 IP…」）：把「出口IP」升级为按绑定 IP 精确比对的硬闸；可探测绑定、手动绑定或清除。
 
 ## 加密快照导出与导入
 
@@ -230,8 +248,8 @@ claude-switch.ps1 diagnose-proxy --config <私有配置.json>
 | 项目 | 说明 |
 |---|---|
 | 时区名称 | Windows 用 `Eastern Standard Time` 这类 ID,安装器会自动把 IP 城市映射过去 |
-| 保镖频率 | 计划任务登录启动,隐藏窗口常驻,每 10 秒巡检(与 Mac 一致) |
-| 保镖判定 | 显式客户端模式按「客户端进程/服务 + TUN」；`auto` / `other` 只查 TUN |
+| 保镖频率 | 计划任务登录启动,隐藏窗口常驻,每 3 秒巡检(解除默认 72 小时超时与电池停机限制,异常退出自动拉起) |
+| 保镖判定 | 审计校验计划任务存活或保镖进程在跑；显式客户端模式按「客户端进程/服务 + TUN」,`auto` / `other` 只查 TUN |
 | IPv6 | 关闭的是所有网卡的 ms_tcpip6 绑定;要恢复: `Enable-NetAdapterBinding -ComponentID ms_tcpip6` |
 | SmartScreen | 首次运行可能弹"Windows 已保护你的电脑" → 点「更多信息」→「仍要运行」 |
 | 账号数据目录 | 传统 EXE 版为 `%APPDATA%\Claude`；MSIX/Appx 为 `%LOCALAPPDATA%\Claude-Data\<PackageFamilyName>`，旧版目录不存在时自动发现 |

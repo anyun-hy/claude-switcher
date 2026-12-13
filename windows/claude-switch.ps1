@@ -1,5 +1,5 @@
 ﻿# Claude 账号切换器 - Windows 核心脚本
-# 用法: powershell -NoProfile -File claude-switch.ps1 check|checkdetail|status|switch A|B|C|D|fix|set-region|set-client|get-flclash-controller|set-flclash-controller|check-update|update-now
+# 用法: powershell -NoProfile -File claude-switch.ps1 check|checkdetail|status|switch A|B|C|D|fix|set-region|set-client|get-bound-ip|set-bound-ip|get-flclash-controller|set-flclash-controller|check-update|update-now
 $ErrorActionPreference = 'Continue'
 try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch {}
 
@@ -9,6 +9,7 @@ $COUNTRY_TARGET = "US"                 # 目标出口国家(安装时按出口�
 $TZ_TARGET = "Eastern Standard Time"   # Windows 时区ID
 $LOCALE_TARGET = "en-US"               # 地区格式目标(安装/set-region 自动写入)
 $PROXY_GROUP = "GLOBAL"                # Clash 代理组名
+$BOUND_IP = ""                         # 账号绑定的出口 IP(空=只按国家判定;非空=出口必须恒等于此 IP)
 # =======================================================
 
 $BASE = Join-Path $env:USERPROFILE ".claude-switcher"
@@ -347,7 +348,7 @@ function Get-ProxyName {
 # 代理客户端在线判定:按安装时识别的客户端分派;auto 任一命中即活,other 只依赖 TUN
 function Test-ProxyAlive {
     switch ($PROXY_MODE) {
-        'clash-verge' { return [bool](Get-Process -Name 'verge-mihomo' -ErrorAction SilentlyContinue) }
+        'clash-verge' { return [bool](Get-Process -Name 'verge-mihomo*' -ErrorAction SilentlyContinue) }
         'flclash'     { return [bool](Get-Process -Name 'FlClashCore','FlClash' -ErrorAction SilentlyContinue) }
         'sing-box'    { return [bool](Get-Process -Name 'sing-box' -ErrorAction SilentlyContinue) }
         'clashx'      { return [bool](Get-Process -Name 'ClashX' -ErrorAction SilentlyContinue) }
@@ -355,11 +356,62 @@ function Test-ProxyAlive {
         'wireguard'   { return [bool](Get-Service -Name 'WireGuardTunnel*' -ErrorAction SilentlyContinue | Where-Object Status -eq 'Running') }
         'other'       { return $true }
         'auto' {
-            if (Get-Process -Name 'verge-mihomo','FlClashCore','FlClash','sing-box','ClashX','Surge' -ErrorAction SilentlyContinue) { return $true }
+            if (Get-Process -Name 'verge-mihomo*','FlClashCore','FlClash','sing-box','ClashX','Surge' -ErrorAction SilentlyContinue) { return $true }
             return [bool](Get-Service -Name 'WireGuardTunnel*' -ErrorAction SilentlyContinue | Where-Object Status -eq 'Running')
         }
-        default { return [bool](Get-Process -Name 'verge-mihomo' -ErrorAction SilentlyContinue) }
+        default { return [bool](Get-Process -Name 'verge-mihomo*' -ErrorAction SilentlyContinue) }
     }
+}
+
+# 保镖计划任务设置审计:检查是否已解除默认 72 小时超时与电池停机限制
+function Test-BodyguardTaskHardened($Task) {
+    if ($null -eq $Task -or $null -eq $Task.Settings) { return $false }
+    $s = $Task.Settings
+    if ([bool]$s.DisallowStartIfOnBatteries -or [bool]$s.StopIfGoingOnBatteries) { return $false }
+    $limit = if ($null -ne $s.ExecutionTimeLimit) { ([string]$s.ExecutionTimeLimit).Trim() } else { '' }
+    if ($limit -notin @('', 'PT0S', 'P0D', '00:00:00')) { return $false }
+    return $true
+}
+
+function Test-BodyguardProcessAlive {
+    try {
+        $procs = Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe' OR Name = 'pwsh.exe'" -ErrorAction SilentlyContinue
+        foreach ($p in $procs) {
+            if ($p.ProcessId -eq $PID) { continue }
+            if ([string]$p.CommandLine -match 'claude-bodyguard\.ps1') { return $true }
+        }
+    } catch {}
+    return $false
+}
+
+# 保镖存活判定:管理员注册的计划任务在普通权限下可能无法读取进程命令行,
+# 因此计划任务处于 Running 或进程命令行命中任一成立即视为在跑;被 72h/电池终止后 State 会落回 Ready。
+function Test-BodyguardAlive($Task = $null) {
+    if ($null -eq $Task) {
+        $Task = Get-ScheduledTask -TaskName 'ClaudeBodyguard' -ErrorAction SilentlyContinue
+    }
+    if ($null -ne $Task -and ([string]$Task.State -eq 'Running')) { return $true }
+    return (Test-BodyguardProcessAlive)
+}
+
+function Get-BodyguardStatus {
+    $bg = Get-ScheduledTask -TaskName 'ClaudeBodyguard' -ErrorAction SilentlyContinue
+    if ($null -eq $bg) { return '保镖=fail:未安装' }
+    $alive = Test-BodyguardAlive $bg
+    $hardened = Test-BodyguardTaskHardened $bg
+    if (-not $alive) {
+        if ([string]$bg.State -eq 'Disabled') {
+            return '保镖=fail:计划任务已禁用(请点一键修复)'
+        }
+        if (-not $hardened) {
+            return '保镖=fail:未运行(计划任务含72h/电池限制,请点一键修复)'
+        }
+        return '保镖=fail:未运行(请点一键修复重新启动)'
+    }
+    if (-not $hardened) {
+        return '保镖=warn:运行中,但计划任务含72h或电池限制(建议点一键修复加固)'
+    }
+    return '保镖=ok:运行中'
 }
 
 function Get-Client {
@@ -401,6 +453,95 @@ function Set-ClientMode([string]$Mode) {
         } catch {}
         $script:exitCode = 1
         "FAIL:代理客户端写入失败，已回滚:$($_.Exception.Message)"
+    }
+}
+
+# 账号绑定出口 IP:空=只按国家判定(默认,向后兼容);非空=「出口IP」检查退化为
+# 精确比对,出口漂到同国家的另一条线也算 fail(账号风控看到的 IP 变了)。
+# 绑定值是用户显式维护的安全不变量,设置/清除都要写回脚本头部,自升级时随
+# 配置行保留,不会因更新丢失。
+function Get-BoundIp {
+    "bound=$(if ($BOUND_IP) { $BOUND_IP } else { '' })"
+    "mode=$(if ($BOUND_IP) { 'pinned' } else { 'country' })"
+}
+
+function Test-BoundIpCandidate([string]$v) {
+    if ($v -notmatch '^(\d{1,3}\.){3}\d{1,3}$') { return $false }
+    $parts = @($v -split '\.')
+    foreach ($part in $parts) {
+        if ($part.Length -gt 1 -and $part.StartsWith('0')) { return $false }
+        if ([int]$part -gt 255) { return $false }
+    }
+    if ([int]$parts[0] -eq 0 -or [int]$parts[0] -ge 224) { return $false }
+    # 出口 IP 只可能是公网单播地址;回环/内网/链路本地/CGNAT/198.18 Fake-IP 段一律当场拒绝。
+    if ($v -match '^(127\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|198\.1[89]\.)') { return $false }
+    return $true
+}
+
+function Set-BoundIp([string]$Value) {
+    # 用法: set-bound-ip <IPv4|auto|clear>
+    #   IPv4   显式绑定(必须是公网单播地址,且检查时仍须同时满足 COUNTRY_TARGET)
+    #   auto   探测当前出口并绑定(出口国家与目标不符时拒绝,避免把错误出口固化)
+    #   clear  清除绑定,退回按国家判定
+    $v = ([string]$Value).Trim()
+    if (-not $v) {
+        $script:exitCode = 1
+        'FAIL:用法: claude-switch.ps1 set-bound-ip <公网IPv4|auto|clear>'
+        return
+    }
+    if ($v -eq 'auto') {
+        $e = Get-Egress
+        if ($e.skipped) {
+            $script:exitCode = 1
+            'FAIL:代理路径失效,已跳过探测(避免真实 IP 出网),未绑定'
+            return
+        }
+        if (-not $e.ip) {
+            $script:exitCode = 1
+            'FAIL:未取到出口 IP,未绑定'
+            return
+        }
+        if ($e.loc -ne $COUNTRY_TARGET) {
+            $script:exitCode = 1
+            "FAIL:当前出口国家 $($e.loc) 与目标 $COUNTRY_TARGET 不符,拒绝自动绑定;请先切换到目标国家的线路"
+            return
+        }
+        if (-not (Test-BoundIpCandidate $e.ip)) {
+            $script:exitCode = 1
+            "FAIL:探测到的出口地址 $($e.ip) 不是有效公网单播 IPv4,未绑定"
+            return
+        }
+        $v = $e.ip
+    } elseif ($v -eq 'clear') {
+        $v = ''
+    } elseif (-not (Test-BoundIpCandidate $v)) {
+        $script:exitCode = 1
+        'FAIL:用法: claude-switch.ps1 set-bound-ip <公网IPv4|auto|clear>'
+        return
+    }
+    $selfPath = $PSCommandPath
+    if (-not $selfPath) { $selfPath = $MyInvocation.MyCommand.Path }
+    if (-not $selfPath -or -not (Test-Path -LiteralPath $selfPath)) {
+        $script:exitCode = 1
+        'FAIL:无法定位当前核心脚本'
+        return
+    }
+    $oldText = [System.IO.File]::ReadAllText($selfPath)
+    try {
+        $newText = Set-ScriptConfigValue $oldText 'BOUND_IP' $v
+        if ($newText -eq $oldText -and $BOUND_IP -ne $v) { throw '核心配置行未更新' }
+        [System.IO.File]::WriteAllText($selfPath, $newText, (New-Object System.Text.UTF8Encoding($true)))
+        $script:BOUND_IP = $v
+        if ($v) {
+            'INFO:出口 IP 检查将同时校验目标国家并按绑定值精确比对;出口漂移会被硬性拦截'
+            "OK:账号绑定出口 IP 已设为 $v"
+        } else {
+            'OK:账号绑定出口 IP 已清除,退回按国家判定'
+        }
+    } catch {
+        try { [System.IO.File]::WriteAllText($selfPath, $oldText, (New-Object System.Text.UTF8Encoding($true))) } catch {}
+        $script:exitCode = 1
+        "FAIL:绑定 IP 写入失败,已回滚:$($_.Exception.Message)"
     }
 }
 
@@ -726,6 +867,9 @@ function Invoke-SetRegion {
         "WARN:地区格式未修改,请手动在「区域格式」中修改"
     }
 
+    if ($BOUND_IP -and $geo.Ip -and $geo.Ip -ne $BOUND_IP) {
+        "WARN:当前已设置绑定出口 IP($BOUND_IP),换区或换节点后请运行 set-bound-ip auto 或 clear 同步更新"
+    }
     "OK:region=$country tz=$ianaTz locale=$locale source=$($geo.Source)"
     if ($tzFromDefault) { "INFO:时区使用国家默认(可手动改)" }
 }
@@ -1566,6 +1710,13 @@ function Invoke-CheckDetail {
 
     $e = Get-Egress
     if ($e.skipped) { "出口IP=fail:代理路径失效,已跳过探测(避免真实 IP 出网)" }
+    elseif ($BOUND_IP) {
+        # 账号绑定 IP 硬闸:必须同时满足目标国家一致性与绑定 IP 精确相等,
+        # 防止手动绑定错误地区 IP 或换区未更新绑定时绕过国家红线,也拦截同国家换线漂移。
+        if ($e.loc -ne $COUNTRY_TARGET) { "出口IP=fail:$($e.ip)/$($e.loc)(期望$COUNTRY_TARGET;账号绑定IP $BOUND_IP)" }
+        elseif ($e.ip -eq $BOUND_IP) { "出口IP=ok:$($e.ip)(绑定)" }
+        else { "出口IP=fail:$($e.ip)(账号绑定IP $BOUND_IP,出口已漂移)" }
+    }
     elseif ($e.loc -eq $COUNTRY_TARGET) { "出口IP=ok:$($e.ip)" }
     else { "出口IP=fail:$($e.ip)/$($e.loc)(期望$COUNTRY_TARGET)" }
 
@@ -1607,8 +1758,7 @@ function Invoke-CheckDetail {
         Format-OptionalResult 'WebRTC' ([string]$w.code) ([string]$w.detail)
     }
 
-    $bg = Get-ScheduledTask -TaskName 'ClaudeBodyguard' -ErrorAction SilentlyContinue
-    if ($bg) { "保镖=ok" } else { "保镖=fail:未安装" }
+    Get-BodyguardStatus
 
     Get-RulesStatus
 
@@ -1808,8 +1958,22 @@ function Invoke-Fix {
     if ((Get-TimeZone).Id -ne $TZ_TARGET) { $adminScript += "Set-TimeZone -Id '$TZ_TARGET'" }
     if (Get-NetAdapterBinding -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue | Where-Object { $_.Enabled }) { $adminScript += "Get-NetAdapterBinding -ComponentID ms_tcpip6 | Disable-NetAdapterBinding -Confirm:`$false" }
     $adminScript += "Clear-DnsClientCache"
-    if (-not (Get-ScheduledTask -TaskName 'ClaudeBodyguard' -ErrorAction SilentlyContinue)) {
-        $adminScript += "`$a = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument '-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$BASE\claude-bodyguard.ps1`"'; `$t = New-ScheduledTaskTrigger -AtLogOn; Register-ScheduledTask -TaskName 'ClaudeBodyguard' -Action `$a -Trigger `$t -Force | Out-Null; Start-ScheduledTask -TaskName 'ClaudeBodyguard'"
+    $bgTask = Get-ScheduledTask -TaskName 'ClaudeBodyguard' -ErrorAction SilentlyContinue
+    $bgNeedRegister = ($null -eq $bgTask) -or ([string]$bgTask.State -eq 'Disabled') -or (-not (Test-BodyguardTaskHardened $bgTask))
+    $bgAlive = Test-BodyguardAlive $bgTask
+    if (-not $bgNeedRegister -and -not $bgAlive) {
+        try {
+            Start-ScheduledTask -TaskName 'ClaudeBodyguard' -ErrorAction Stop
+            Start-Sleep -Milliseconds 300
+            $bgTask = Get-ScheduledTask -TaskName 'ClaudeBodyguard' -ErrorAction SilentlyContinue
+            $bgAlive = Test-BodyguardAlive $bgTask
+        } catch {}
+    }
+    if ($bgNeedRegister) {
+        $bgEsc = $BASE.Replace("'", "''")
+        $adminScript += "`$bgPath = '$bgEsc\claude-bodyguard.ps1'; `$a = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument ('-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"' + `$bgPath + '`"'); `$t = New-ScheduledTaskTrigger -AtLogOn; `$s = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew; Register-ScheduledTask -TaskName 'ClaudeBodyguard' -Action `$a -Trigger `$t -Settings `$s -Force | Out-Null; Stop-ScheduledTask -TaskName 'ClaudeBodyguard' -ErrorAction SilentlyContinue; Start-ScheduledTask -TaskName 'ClaudeBodyguard'"
+    } elseif (-not $bgAlive) {
+        $adminScript += "Start-ScheduledTask -TaskName 'ClaudeBodyguard'"
     }
     if ($adminScript.Count -gt 0) {
         "FIX:修复时区/IPv6/DNS/保镖(需要管理员授权)..."
@@ -1907,6 +2071,11 @@ function Invoke-Fix {
     Start-Sleep 2
     $e = Get-Egress
     if ($e.skipped) { "FIX:出口IP ✗ 代理路径失效,已跳过探测 — 请先恢复代理/TUN 再复验" }
+    elseif ($BOUND_IP) {
+        if ($e.loc -ne $COUNTRY_TARGET) { "FIX:出口IP ✗ ($($e.ip)/$($e.loc),期望$COUNTRY_TARGET;绑定 $BOUND_IP) — 出口国家与目标不符" }
+        elseif ($e.ip -eq $BOUND_IP) { "FIX:出口IP ✓ ($($e.ip) 与账号绑定一致)" }
+        else { "FIX:出口IP ✗ ($($e.ip) ≠ 绑定 $BOUND_IP) — 请切回账号绑定的出口线路,或运行 set-bound-ip 重新绑定" }
+    }
     elseif ($e.loc -eq $COUNTRY_TARGET) { "FIX:出口IP ✓ ($($e.ip))" }
     else { "FIX:出口IP ✗ ($($e.ip)/$($e.loc),期望$COUNTRY_TARGET) — 请换节点/线路" }
     "FIX:修复流程结束"
@@ -2967,10 +3136,10 @@ function Invoke-UpdateNow {
             if (-not (Test-Path -LiteralPath (Join-Path $pkgDir $fn))) { throw "更新包缺少 $fn" }
         }
 
-        # 保留当前安装的 5 项用户配置
+        # 保留当前安装的 6 项用户配置
         $currentText = [System.IO.File]::ReadAllText((Join-Path $BASE 'claude-switch.ps1'))
         $newText = [System.IO.File]::ReadAllText($newCore.FullName)
-        foreach ($name in @('PROXY_MODE', 'COUNTRY_TARGET', 'TZ_TARGET', 'LOCALE_TARGET', 'PROXY_GROUP')) {
+        foreach ($name in @('PROXY_MODE', 'COUNTRY_TARGET', 'TZ_TARGET', 'LOCALE_TARGET', 'PROXY_GROUP', 'BOUND_IP')) {
             $value = Get-ScriptConfigValue $currentText $name
             if ($null -ne $value) { $newText = Set-ScriptConfigValue $newText $name ([string]$value) }
         }
@@ -3101,6 +3270,8 @@ try {
         'set-region'   { Invoke-SetRegion }
         'set-client'   { Set-ClientMode $args[1] }
         'get-client'   { Get-Client }
+        'get-bound-ip' { Get-BoundIp }
+        'set-bound-ip' { Set-BoundIp $args[1] }
         'get-flclash-controller' { Get-FlClashControllerSetting }
         'set-flclash-controller' { Set-FlClashControllerSetting $args[1] }
         'fingerprint'  { Get-Fingerprint }
@@ -3137,7 +3308,7 @@ try {
         'export-diagnostics' { Export-Diagnostics $args[1] }
         default        {
             $exitCode = 1
-            "用法: claude-switch.ps1 checkdetail|status|fix|switch A|B|set-region|check-update|update-now|rules-status|get-check-config|set-check-config|export-diagnostics|fingerprint|cli-info|open-safe|diagnose-proxy|get-flclash-controller|set-flclash-controller"
+            "用法: claude-switch.ps1 checkdetail|status|fix|switch A|B|set-region|set-bound-ip <IPv4|auto|clear>|check-update|update-now|rules-status|get-check-config|set-check-config|export-diagnostics|fingerprint|cli-info|open-safe|diagnose-proxy|get-flclash-controller|set-flclash-controller"
         }
     }
 } catch {

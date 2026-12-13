@@ -135,7 +135,7 @@ printf '%s\n' "$observed"
         run = self.run_core("get-client")
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertIn("client=tag", run.stdout)
-        self.assertIn("clients=tag,clash-verge,flclash", run.stdout)
+        self.assertIn("clients=tag,clash-verge,clash-party,flclash", run.stdout)
 
     @unittest.skipUnless(sys.platform == "darwin", "macOS sed syntax")
     def test_switching_client_recognizes_tag_and_rejects_unknown(self):
@@ -217,7 +217,10 @@ esac''')
         text = INSTALLER.read_text(encoding="utf-8")
         start = text.index('CLASH_DIR="$H/Library/Application Support/')
         end = text.index('echo "✓ 代理客户端: $MODE"', start)
-        code = text[start:end].replace("/Applications/Bettbox.app", str(self.root / "Bettbox.app"))
+        code = (text[start:end]
+                .replace("/Applications/Bettbox.app", str(self.root / "Bettbox.app"))
+                .replace("/Applications/Clash Party.app", str(self.root / "Clash Party.app"))
+                .replace("/Applications/Mihomo Party.app", str(self.root / "Mihomo Party.app")))
         code += '\nprintf "selected=%s\\n" "$MODE"\n'
         env = dict(self.env, H=str(self.home), TAG_EXE=TAG_EXE)
         clash = self.home / "Library/Application Support/io.github.clash-verge-rev.clash-verge-rev"
@@ -289,7 +292,7 @@ esac''')
         self.stub("ifconfig", "echo 'inet 198.18.0.1'")
         self.stub("readlink", "echo /var/db/timezone/zoneinfo/Asia/Tokyo")
         self.stub("systemsetup", "echo 'Time Zone: Asia/Tokyo'")
-        self.stub("networksetup", "exit 0")
+        self.stub("networksetup", "echo 'IPv6: Off'")
         self.stub("defaults", "echo ja_JP")
         self.stub("sleep", "exit 0")
 

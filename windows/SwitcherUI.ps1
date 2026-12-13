@@ -428,8 +428,21 @@ function Invoke-Core([string[]]$coreArgs) {
     $script:lastCoreExit = 1
     if ($PSVersionTable.PSVersion.Major -ge 7) { $PSNativeCommandArgumentPassing = 'Legacy' }
     $quotedArgs = @($coreArgs | ForEach-Object { Quote-UiArgument ([string]$_) })
-    $out = & powershell -NoProfile -ExecutionPolicy Bypass -File $CORE @quotedArgs 2>$null
-    $script:lastCoreExit = $LASTEXITCODE
+    # 核心脚本把 stdout 设成 UTF-8 再写输出(JSON 里含中文检查项名)。GUI 由托盘、
+    # 计划任务或双击启动时,父进程控制台是系统默认代码页(中文 Windows 是 GBK/936),
+    # 用 GBK 去解 UTF-8 字节会把「生态可达性」这类中文解成乱码,ConvertFrom-Json
+    # 直接失败,弹「检查设置格式无效」。调用子进程期间把父进程 OutputEncoding 临时
+    # 切成 UTF-8,读完恢复 —— 和核心脚本读 sqlite/python 输出前设 UTF-8 是同一套约定。
+    $prevEnc = $null
+    try { $prevEnc = [Console]::OutputEncoding } catch {}
+    try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
+    $out = $null
+    try {
+        $out = & powershell -NoProfile -ExecutionPolicy Bypass -File $CORE @quotedArgs 2>$null
+        $script:lastCoreExit = $LASTEXITCODE
+    } finally {
+        if ($null -ne $prevEnc) { try { [Console]::OutputEncoding = $prevEnc } catch {} }
+    }
     return ($out | Out-String).Trim()
 }
 function Quote-UiArgument([string]$Argument) {
@@ -477,7 +490,7 @@ function Start-CommandOperation([string]$Operation, [string[]]$CoreArgs, [string
             $allArgs = @('-NoProfile','-ExecutionPolicy','Bypass','-File',$core) + $commandArgs
             $quoted = @($allArgs | ForEach-Object {
                 $arg = [string]$_
-                if ($arg -notmatch '[\s"]') { $arg } else {
+                if ($arg.Length -eq 0) { '""' } elseif ($arg -notmatch '[\s"]') { $arg } else {
                     $sb = New-Object System.Text.StringBuilder; [void]$sb.Append('"'); $slashes = 0
                     foreach ($char in $arg.ToCharArray()) {
                         if ($char -eq [char]92) { $slashes++; continue }
@@ -648,7 +661,7 @@ function Complete-UiOperation([string]$Operation, $Result) {
         else { Set-Banner $(if ($text) { $text } else { '切换未返回成功结果，请重试' }) 'error' }
         Refresh-Checks; return
     }
-    if ($Operation -in @('set-client','set-region','set-flclash-controller')) {
+    if ($Operation -in @('set-client','set-region','set-flclash-controller','set-bound-ip')) {
         if ($exit -eq 0 -and $text -match '(?m)^OK:') { Set-Banner ($text -split "`r?`n" | Select-Object -Last 1) 'success' }
         else { Set-Banner $(if ($text) { $text } else { '操作失败，请重试' }) 'error' }
         Refresh-Checks; return
@@ -680,6 +693,7 @@ function Show-ToolsWindow {
             <Button x:Name="BtnFingerprint" Content="设备指纹体检" Margin="0,0,6,8" Padding="12,9"/><Button x:Name="BtnCliInfo" Content="Claude Code CLI 体检" Margin="6,0,0,8" Padding="12,9"/>
             <Button x:Name="BtnOpenSafe" Content="安全打开链接…" Margin="0,0,6,8" Padding="12,9"/><Button x:Name="BtnRegion" Content="重新适配出口地区" Margin="6,0,0,8" Padding="12,9"/>
             <Button x:Name="BtnSnapshotExport" Content="导出加密快照…" Margin="0,0,6,8" Padding="12,9"/><Button x:Name="BtnSnapshotImport" Content="导入加密快照…" Margin="6,0,0,8" Padding="12,9"/>
+<Button x:Name="BtnBoundIp" Content="账号绑定出口 IP…" Margin="0,0,6,8" Padding="12,9"/>
         </UniformGrid>
         <Border Grid.Row="2" CornerRadius="10" Background="#0DFFFFFF" BorderBrush="#1FFFFFFF" BorderThickness="1" Padding="10" Margin="0,8,0,0">
             <TextBox x:Name="ToolOutput" Text="选择上方工具；体检结果只显示在本机。" FontFamily="Consolas" FontSize="12" Foreground="#E6FFFFFF" Background="Transparent" BorderThickness="0" IsReadOnly="True" TextWrapping="Wrap" AcceptsReturn="True" VerticalScrollBarVisibility="Auto"/>
@@ -697,9 +711,52 @@ function Show-ToolsWindow {
     $toolWin.FindName('BtnRegion').Add_Click({ if (-not $script:isBusy) { $toolWin.Close(); Set-Banner '正在重新适配出口地区，可能需要管理员授权…' 'info'; Start-CommandOperation 'set-region' @('set-region') } })
     $toolWin.FindName('BtnSnapshotExport').Add_Click({ Show-SnapshotDialog 'export' $toolWin })
     $toolWin.FindName('BtnSnapshotImport').Add_Click({ Show-SnapshotDialog 'import' $toolWin })
+    $toolWin.FindName('BtnBoundIp').Add_Click({ Show-BoundIpDialog $toolWin })
     $toolWin.FindName('BtnCloseTools').Add_Click({ $toolWin.Close() })
     $toolWin.Add_Closed({ $script:activeToolOutput = $null })
     [void]$toolWin.ShowDialog()
+}
+function Show-BoundIpDialog($Owner) {
+    if ($script:isBusy) { return }
+    # 账号绑定出口 IP 硬闸的设置入口:读当前绑定值(只读命令,同步执行)。
+    $boundText = Invoke-Core @('get-bound-ip')
+    $boundNow = ''
+    if ($script:lastCoreExit -eq 0 -and $boundText -match '(?m)^bound=(\S*)$') { $boundNow = $Matches[1] }
+    $inputXaml = @"
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Title="账号绑定出口 IP" Width="560" Height="360" ResizeMode="NoResize" WindowStartupLocation="CenterOwner" Background="#FF12141D" Foreground="White">
+    <StackPanel Margin="22">
+        <TextBlock Text="账号绑定出口 IP" FontSize="18" FontWeight="Bold"/>
+        <TextBlock x:Name="BoundCurrent" FontSize="12" Foreground="#B3FFFFFF" Margin="0,6,0,2"/>
+        <TextBlock Text="绑定后当前安装的「出口IP」硬性检查将同时要求匹配目标国家且精确等于此 IP(同国家换线漂移也会拦截;A–D 共用此全局绑定,换专线时请同步更新)。点「清除绑定」可退回仅按国家判定。" FontSize="11" Foreground="#B3FFFFFF" TextWrapping="Wrap" Margin="0,4,0,12"/>
+        <TextBlock Text="手动绑定 IP(公网单播 IPv4,不含前导零)" FontSize="11"/>
+        <TextBox x:Name="BoundIpInput" MinHeight="34" Margin="0,6,0,0" ToolTip="例如 203.0.113.10;内网/回环/198.18 Fake-IP 地址会被拒绝"/>
+        <TextBlock x:Name="BoundError" Foreground="#FFF87171" FontSize="11" TextWrapping="Wrap" Margin="0,8,0,0"/>
+        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,16,0,0">
+            <Button x:Name="BtnBoundClear" Content="清除绑定" Padding="14,7" Margin="0,0,8,0"/>
+            <Button x:Name="BtnBoundAuto" Content="探测并绑定当前出口" Padding="14,7" Margin="0,0,8,0"/>
+            <Button x:Name="BtnBoundSave" Content="保存绑定" Padding="14,7" Background="#FF6366F1"/>
+        </StackPanel>
+    </StackPanel>
+</Window>
+"@
+    $inputReader = New-Object System.Xml.XmlNodeReader ([xml]$inputXaml); $inputWin = [Windows.Markup.XamlReader]::Load($inputReader); $inputWin.Owner = $Owner
+    $inputWin.FindName('BoundCurrent').Text = if ($boundNow) { "当前绑定:$boundNow(出口必须恒等于此 IP)" } else { '当前绑定:未绑定(按国家判定)' }
+    if ($boundNow) { $inputWin.FindName('BoundIpInput').Text = $boundNow }
+    $startSet = {
+        param([string]$value)
+        $inputWin.Close()
+        Set-Banner $(if ($value -eq 'auto') { '正在探测当前出口并绑定…' } elseif ($value -eq 'clear') { '正在清除出口 IP 绑定…' } else { "正在绑定出口 IP $value…" }) 'info'
+        Start-CommandOperation 'set-bound-ip' @('set-bound-ip', $value)
+    }
+    $inputWin.FindName('BtnBoundSave').Add_Click({
+        $ip = $inputWin.FindName('BoundIpInput').Text.Trim()
+        if (-not $ip) { $inputWin.FindName('BoundError').Text = '请输入要绑定的公网 IPv4，或点「清除绑定」'; return }
+        if ($ip -notmatch '^(\d{1,3}\.){3}\d{1,3}$') { $inputWin.FindName('BoundError').Text = '请输入合法公网 IPv4(不含前导零)'; return }
+        & $startSet $ip
+    })
+    $inputWin.FindName('BtnBoundAuto').Add_Click({ & $startSet 'auto' })
+    $inputWin.FindName('BtnBoundClear').Add_Click({ & $startSet 'clear' })
+    [void]$inputWin.ShowDialog()
 }
 function Show-OpenSafeDialog($Owner) {
     if ($script:isBusy) { return }
@@ -836,7 +893,7 @@ function Start-UpdateCheck([bool]$manual) {
     if (-not $manual) { $cache = Read-UpdateCache; if (Test-UpdateCacheFresh $cache) { if ($cache.status -eq 'update_available' -and $cache.latest) { Show-UpdateAvailable ([string]$cache.latest); return }; if ($cache.status -eq 'dismissed') { return } } }
     if ($script:checkTimer) { $script:checkTimer.Stop(); $script:checkTimer = $null }
     $script:checkManual = $manual; if ($manual) { Show-UpdateChecking }
-    try { $script:checkJob = Start-Job -ScriptBlock { param($core) & powershell -NoProfile -ExecutionPolicy Bypass -File $core check-update 2>$null } -ArgumentList $CORE } catch { $script:checkJob = $null; if ($manual) { Show-UpdateNote ("检查更新失败：" + $_.Exception.Message) $true }; return }
+    try { $script:checkJob = Start-Job -ScriptBlock { param($core) try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}; & powershell -NoProfile -ExecutionPolicy Bypass -File $core check-update 2>$null } -ArgumentList $CORE } catch { $script:checkJob = $null; if ($manual) { Show-UpdateNote ("检查更新失败：" + $_.Exception.Message) $true }; return }
     $script:checkTimer = New-Object System.Windows.Threading.DispatcherTimer; $script:checkTimer.Interval = [TimeSpan]::FromMilliseconds(500)
     $script:checkTimer.Add_Tick({
         if (-not $script:checkJob) { $script:checkTimer.Stop(); return }
@@ -861,7 +918,7 @@ $win.FindName('BtnUpdate').Add_Click({
     if ($script:updateRunning -or $script:isBusy) { return }
     $script:updateRunning = $true; $win.FindName('BtnUpdate').IsEnabled = $false; $win.FindName('BtnLater').IsEnabled = $false; $win.FindName('BtnCheckUpdate').IsEnabled = $false
     if ($script:updateTimer) { $script:updateTimer.Stop(); $script:updateTimer = $null }; Set-UpdateText '正在下载并校验…' '#FFE0E7FF'
-    try { $script:updateJob = Start-Job -ScriptBlock { param($core) & powershell -NoProfile -ExecutionPolicy Bypass -File $core update-now 2>$null } -ArgumentList $CORE } catch { $script:updateRunning = $false; $win.FindName('BtnUpdate').IsEnabled = $true; $win.FindName('BtnLater').IsEnabled = $true; $win.FindName('BtnCheckUpdate').IsEnabled = $true; Set-UpdateText ("更新失败：" + $_.Exception.Message) '#FFF87171'; return }
+    try { $script:updateJob = Start-Job -ScriptBlock { param($core) try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}; & powershell -NoProfile -ExecutionPolicy Bypass -File $core update-now 2>$null } -ArgumentList $CORE } catch { $script:updateRunning = $false; $win.FindName('BtnUpdate').IsEnabled = $true; $win.FindName('BtnLater').IsEnabled = $true; $win.FindName('BtnCheckUpdate').IsEnabled = $true; Set-UpdateText ("更新失败：" + $_.Exception.Message) '#FFF87171'; return }
     $script:updateTimer = New-Object System.Windows.Threading.DispatcherTimer; $script:updateTimer.Interval = [TimeSpan]::FromMilliseconds(500)
     $script:updateTimer.Add_Tick({
         if (-not $script:updateJob) { $script:updateTimer.Stop(); return }; if ($script:updateJob.State -notin @('Completed','Failed','Stopped')) { return }

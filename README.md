@@ -126,7 +126,7 @@ macOS 核心与保镖用系统返回的可执行文件路径识别代理，搜�
 
 ## 安装
 
-**系统要求**：macOS · Clash Verge / FlClash / Bettbox / TAG / Shadowrocket / sing-box / ClashX / Surge 任一（TUN 可用）· Claude 桌面版 · python3
+**系统要求**：macOS · Clash Verge / Clash Party / FlClash / Bettbox / TAG / Shadowrocket / sing-box / ClashX / Surge 任一（TUN 可用）· Claude 桌面版 · python3
 
 > **Windows 用户**：[`windows/`](windows/) 目录提供 Windows 版（PowerShell + WPF，Beta），安装与注意事项见 [windows/README.md](windows/README.md)。
 > **Linux 用户**：[`linux/`](linux/) 目录提供 Linux 版（bash + systemd，Beta），支持从应用菜单打开 GTK 监测窗口、点击托盘查看 14 项安检摘要、显示发行版，并通过已安装的 claude-desktop 启动 Claude Code 桌面会话。使用说明见 [linux/README.md](linux/README.md)。
@@ -191,8 +191,9 @@ git clone --branch main https://github.com/anyun-hy/claude-switcher.git
 
 启动后，顶部菜单栏会显示盾牌图标，Dock 不显示应用图标。首次启动自动打开主窗口；关闭窗口或切换账号成功后只隐藏窗口，仍可从盾牌菜单重新打开。
 
-- 菜单显示当前账号和「最近检查」结果（通过 / 通过（含跳过）/ 有警告 / 失败 / 检查中），提供「打开主窗口」「检查设置」「导出诊断日志」「重新检查」「退出并关闭 Claude…」「退出 Claude 切换器」。A–D 切换仍在主窗口完成。
-- 启动时检查一次；隐藏期间不轮询网络，展开菜单只读取本地账号状态。每次切换账号前会重新完成全部环境检查，检查失败、超时或输出不完整时不会执行切换；警告沿用现有放行规则（主窗口顶部总览同步区分「通过 / 有警告 / 含跳过 / 未通过」）。
+- 菜单显示当前账号和「最近检查」结果（通过 / 通过（含跳过）/ 有警告 / 失败 / 检查中），提供「打开主窗口」「重新检查」「官方版本免费与举报」「检查更新」「检查设置」「工具…」「空闲自动退出」「导出诊断日志」「退出并关闭 Claude…」「退出 Claude 切换器」。A–D 切换仍在主窗口完成。
+- **空闲自动退出（仅 Claude 桌面版，默认关闭）**：可在盾牌菜单的「空闲自动退出」子菜单或「检查设置」窗口中选择 `关闭 / 5 分钟 / 10 分钟 / 30 分钟`（立即生效，独立保存于应用偏好，不影响 `checks.json` 与终端 Claude Code CLI）。仅在切换器常驻菜单栏运行期间生效：通过窗口激活、点击/滚轮命中 Claude 窗口及前台键鼠空闲时长（无需辅助功能或输入监控权限）监测界面操作，并结合 Claude 进程树 CPU 增量、磁盘写入增量与新增外部工作子进程保守识别进行中的会话；连续无交互且无会话活跃达到设定时长后温和退出 Claude 桌面版（绝不强杀，且在切换账号/一键修复期间自动暂缓、系统休眠唤醒后预留宽限期）。外部进程无法读取 Electron 内部回复状态，若经常执行超过 5 分钟且本地无输出的纯服务端等待任务，建议选择 `10 分钟` 或 `30 分钟`。
+- 启动时检查一次；展开菜单只读取本地账号状态。每次切换账号前会重新完成全部环境检查，检查失败、超时或输出不完整时不会执行切换；警告沿用现有放行规则（主窗口顶部总览同步区分「通过 / 有警告 / 含跳过 / 未通过」）。
 - 检查、修复、切换和指纹体检期间不会重复执行操作；修复、账号切换或联动关闭期间暂时不能退出。操作结束后可从菜单明确退出。
 - 默认 `Cmd + Q` /「退出 Claude 切换器」不会关闭正在运行的 Claude，也不会卸载或停止独立的保镖、时区看门狗和自动更新服务。如需收工或断代理前一键温和退出 Claude 桌面版、当前用户的 Claude Code CLI 与切换器，请显式选择菜单中的「退出并关闭 Claude…」（或运行 `claude-switch.sh quit-claude`）。应用本身不会新增登录自启动。
 
@@ -399,14 +400,16 @@ Windows 加密快照使用 `.csnap`（PBKDF2-HMAC-SHA256 + AES-256-CBC + HMAC-SH
 ~/.local/bin/claude-switch.sh set-client flclash
 ```
 
-支持 `clash-verge|flclash|bettbox|tag|shadowrocket|sing-box|clashx|surge|auto`。改完重新跑一次 `checkdetail` 即可：
+支持 `tag|clash-verge|clash-party|flclash|bettbox|shadowrocket|sing-box|clashx|surge|auto`。改完重新跑一次 `checkdetail` 即可：
 
 - TAG 按指定内核的完整路径识别，TUN 与规则仍需在 TAG 中配置；Fake-IP 检测不证明实际路由，切换器不会自动重写 TAG 规则，详见 [TAG 适配说明](docs/TAG_ADAPTATION.md)。
 
+- 换成 Clash Party（原 Mihomo Party）后，「代理内核」与保镖识别其内置 `Contents/Resources/sidecar/mihomo*` 内核进程（配置目录 `~/Library/Application Support/mihomo-party`，不会把常驻 root helper 误判为在线），并优先通过运行中的 Unix socket（`/tmp/mihomo-party-<uid>-<pid>.sock`）或 `external-controller` 读取运行模式与 `/rules`；直连（`direct`）模式会直接拦截，规则模式下若未读取到控制接口则回退 fake-ip 行为检测。也可通过 `get-clash-party-controller` / `set-clash-party-controller <端口|本机地址|socket路径|auto>` 指定控制接口。请在 Clash Party 中开启 TUN（Fake-IP）并在覆写/规则置顶里加入 Claude 生态域名与 STUN UDP 端口规则（本功能尚未在 Clash Party 真机上做完整联调验收）
 - 换成 FlClash 后，「代理内核」与保镖识别 `FlClashCore`/`FlClash` 进程；WebRTC 与其他非 Clash Verge 客户端一致，STUN 无响应显示「未确认」，不会把未验证当作已安全拒绝
 - 换成 Bettbox 后，「代理内核」与保镖识别 `BettboxCore`/`Bettbox` 进程；其规则写入尚未自动化，仍需在客户端内自行添加 Claude 域名与 STUN 端口置顶规则
 - 换成 Shadowrocket 后，「代理内核」检查 `scutil --nc` 的连接状态，不再去找 Clash Verge
-- FlClash 可通过「一键修复」自动补齐当前 Profile 的 Claude 生态域名与 STUN UDP 端口规则；其他非 Clash 客户端仍需自行配置，「规则置顶」使用 fake-ip 行为检测
+- FlClash 可通过「一键修复」自动补齐当前 Profile 的 Claude 生态域名与 STUN UDP 端口规则；其他非 Clash Verge 客户端仍需自行配置，「规则置顶」使用内核审查或 fake-ip 行为检测
+- macOS 的「IPv6」检查、安装器与「一键修复」会自动扫描当前活跃网络服务（兼容仅以太网连接的 Mac mini / Studio / 扩展坞场景及 Wi-Fi，自动排除未插线的 Thunderbolt Bridge / 蓝牙等默认伪服务），不再写死 `Wi-Fi`
 - 「保镖」同时核对客户端模式与最近成功巡检；模式不一致时，界面切换和「一键修复」可请求管理员权限同步 `MODE`。同步模式不等于升级守护代码，完整升级仍通过安装器或界面更新完成；重新检查通过前不能启动 Claude。
 
 ### FlClash 一键修复
