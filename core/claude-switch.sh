@@ -4803,6 +4803,7 @@ ASEOF
 
     extras=""
     [ "$stun_changed" -eq 1 ] && extras="${extras}、STUN探针"
+    [ "$wrapper_replaced" -eq 1 ] && extras="${extras}、CLI包装器"
     [ "$app_updated" -eq 1 ] && extras="${extras}、界面App"
     [ "$daemon_updated" -eq 1 ] && extras="${extras}、守护进程"
     if [ -n "$extras" ]; then
@@ -4853,6 +4854,7 @@ fingerprint() {
 # 一次性隔离浏览器:独立临时 profile,禁用非代理 UDP,关闭后销毁;URL 仅允许 http/https
 # Claude Code CLI 体检:只读检测安装方式/版本/多份安装冲突,不执行卸载或重装
 cli_info() {
+    ensure_claude_wrapper
     echo "# Claude Code CLI 体检 $(date '+%F %T')"
     if is_switcher_claude_wrapper "$HOME/.local/bin/claude"; then
         echo "CLI包装器=ok:$HOME/.local/bin/claude"
@@ -5160,6 +5162,44 @@ is_switcher_claude_wrapper() {
     local f="${1:-}"
     [ -f "$f" ] || return 1
     head -n 5 "$f" 2>/dev/null | grep -q 'claude-switcher-cli-wrapper'
+}
+
+# 从旧版升级上来时旧 self_update 不认识 claude-wrapper.sh;当核心已安装在 ~/.local/bin 且 ~/.local/bin/claude 缺失未占用时自动补齐(与 core/claude-wrapper.sh 字节一致)
+ensure_claude_wrapper() {
+    local bin_dir="$HOME/.local/bin" target="$HOME/.local/bin/claude" tmp
+    [ -f "$bin_dir/claude-switch.sh" ] && [ ! -L "$bin_dir" ] || return 0
+    [ ! -e "$target" ] && [ ! -L "$target" ] || return 0
+    tmp=$(mktemp "$bin_dir/.claude-wrapper.XXXXXXXX" 2>/dev/null) || return 0
+    cat > "$tmp" <<'WRAPPER_EOF'
+#!/bin/bash
+# claude-switcher-cli-wrapper
+# Executable wrapper for ~/.local/bin/claude so terminal sessions, IDE plugins,
+# and GUI subprocesses launch Claude Code through the active slot's neutral
+# CLAUDE_CONFIG_DIR after rejecting external auth env overrides and auditing.
+set -euo pipefail
+
+for _var in ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN \
+    CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY ANTHROPIC_PROFILE; do
+    if [ -n "${!_var-}" ]; then
+        echo "FAIL:检测到认证环境变量 ${_var}，无法保证账号隔离，已拒绝启动" >&2
+        exit 1
+    fi
+done
+
+_core="${CLAUDE_SWITCHER_CORE:-$HOME/.local/bin/claude-switch.sh}"
+if [ ! -x "$_core" ]; then
+    echo "FAIL:未找到核心脚本 $_core，请先运行安装程序" >&2
+    exit 1
+fi
+
+exec "$_core" cli "$@"
+WRAPPER_EOF
+    if chmod 755 "$tmp" 2>/dev/null && mv -f "$tmp" "$target" 2>/dev/null; then
+        log "已自动补齐 CLI 隔离包装脚本: $target"
+    else
+        rm -f "$tmp" 2>/dev/null || true
+    fi
+    return 0
 }
 
 resolve_real_claude_bin() {
@@ -5585,6 +5625,7 @@ cli_lock_release() {
 run_cli() {
     local cur dir cli_path audit var pid
     cli_lock_acquire || return 1
+    ensure_claude_wrapper
     [ -f "$BASE/current" ] || { echo "FAIL:请先在桌面切换器中初始化账号"; return 1; }
     cur=$(cat "$BASE/current")
     dir=$(cli_config_dir "$cur") || { echo "FAIL:当前账号无效，请先重新切换账号"; return 1; }
@@ -5666,6 +5707,7 @@ import re
 import secrets
 import sys
 import tempfile
+import uuid
 from pathlib import Path
 
 action, slot, root_arg, id_dir_arg = sys.argv[1:5]
@@ -5673,18 +5715,44 @@ root_path = Path(root_arg)
 id_dir = Path(id_dir_arg)
 slot_path = id_dir / f"{slot}.json"
 
+# Per-slot keys: archived with the outgoing slot and restored for the incoming slot.
 IDENTITY_KEYS = (
     "oauthAccount",
     "userID",
     "machineID",
+    "remoteControlMachineId",
     "firstStartTime",
     "accountUuid",
     "organizationUuid",
     "claudeAiOauth",
+    # Account-scoped state: project list, remote links, prompts and notifications
+    "projects",
+    "remoteControlChosenLinks",
+    "remoteControlSurfacesSeen",
+    "replBridgePlaceholders",
+    "grantLinksNoted",
+    "seenNotifications",
+    "groveChoiceSeenAt",
+    "additionalModelOptionsAnsweredAt",
+    "lowerAutoWindowAskedOf",
+    "lowerAutoWindowToldTo",
+    "opusProMigrationComplete",
+    "opusProMigrationTimestamp",
+    "sonnet1m45MigrationComplete",
+    "hasResetAutoModeOptInForDefaultOffer",
+    "pluginUsage",
 )
 PURGE_EXACT = {"cachedStatsigGates", "orgModelDefaultCache"}
-PURGE_PREFIXES = ("cachedGrowthBookFeatures", "cachedFeatureFlags")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+
+def is_purge_key(key):
+    # Cross-account caches: any cached*, *Cache, *CacheSlots key (covers future cache keys too).
+    if key in IDENTITY_KEYS:
+        return False
+    return (key in PURGE_EXACT or key.startswith("cached")
+            or key.endswith("Cache") or key.endswith("CacheSlots"))
 
 
 def fail(text):
@@ -5739,6 +5807,14 @@ def unique_hex64(used):
             return cand
 
 
+def unique_uuid(used):
+    while True:
+        cand = str(uuid.uuid4())
+        if cand not in used:
+            used.add(cand)
+            return cand
+
+
 reject_symlink(id_dir, "身份快照目录")
 
 if action == "archive":
@@ -5755,11 +5831,12 @@ elif action == "load":
     if root_data is None:
         root_data = {}
     for k in list(root_data.keys()):
-        if k in IDENTITY_KEYS or k in PURGE_EXACT or any(k.startswith(p) for p in PURGE_PREFIXES):
+        if k in IDENTITY_KEYS or is_purge_key(k):
             root_data.pop(k, None)
 
     used_user_ids = set()
     used_machine_ids = set()
+    used_remote_ids = set()
     if id_dir.is_dir():
         for other in id_dir.glob("*.json"):
             if other.stem == slot or other.is_symlink():
@@ -5771,10 +5848,13 @@ elif action == "load":
             if isinstance(odata, dict):
                 uid = odata.get("userID")
                 mid = odata.get("machineID")
+                rid = odata.get("remoteControlMachineId")
                 if isinstance(uid, str) and uid:
                     used_user_ids.add(uid)
                 if isinstance(mid, str) and mid:
                     used_machine_ids.add(mid)
+                if isinstance(rid, str) and rid:
+                    used_remote_ids.add(rid)
 
     ident = load_json_obj(slot_path, f"槽位 {slot} 身份快照", allow_missing=True)
     if ident is None:
@@ -5786,6 +5866,9 @@ elif action == "load":
     cur_mid = ident.get("machineID")
     if not (isinstance(cur_mid, str) and HEX64_RE.match(cur_mid) and cur_mid not in used_machine_ids):
         ident["machineID"] = unique_hex64(used_machine_ids)
+    cur_rid = ident.get("remoteControlMachineId")
+    if not (isinstance(cur_rid, str) and UUID_RE.match(cur_rid) and cur_rid not in used_remote_ids):
+        ident["remoteControlMachineId"] = unique_uuid(used_remote_ids)
 
     for k in IDENTITY_KEYS:
         if k in ident:
@@ -5815,7 +5898,8 @@ cleanup_peripheral_caches() {
     for target in \
         "$HOME/Library/HTTPStorages/com.anthropic.claudefordesktop" \
         "$HOME/Library/HTTPStorages/com.anthropic.claudefordesktop.binarycookies" \
-        "$HOME/Library/Cookies/com.anthropic.claudefordesktop.binarycookies"; do
+        "$HOME/Library/Cookies/com.anthropic.claudefordesktop.binarycookies" \
+        "$HOME/Library/Caches/com.anthropic.claudefordesktop"; do
         [ -e "$target" ] || continue
         if [ -L "$target" ]; then
             log "WARN:跳过符号链接外围缓存: $target"
@@ -6358,6 +6442,7 @@ switch_to() {
     target="${1:-}"
     valid_account "$target" || return 1
     cli_lock_acquire || return 1
+    ensure_claude_wrapper
     cur="none"; [ -f "$BASE/current" ] && cur=$(cat "$BASE/current")
     just_archived=0
 

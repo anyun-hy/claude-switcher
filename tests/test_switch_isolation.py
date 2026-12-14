@@ -24,6 +24,7 @@ SWITCH_FUNCTIONS = (
     "quit_claude",
     "cli_config_dir",
     "is_switcher_claude_wrapper",
+    "ensure_claude_wrapper",
     "resolve_real_claude_bin",
     "prepare_cli_config_dir",
     "write_current_slot",
@@ -108,6 +109,20 @@ macos_process_paths() { return 0; }
             "accountUuid": "11111111-1111-1111-1111-111111111111",
             "organizationUuid": "22222222-2222-2222-2222-222222222222",
             "claudeAiOauth": {"expiresAt": 12345},
+            "remoteControlMachineId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            "projects": {"/Users/dev/proj-a": {"allowedTools": []}},
+            "seenNotifications": {"n1": 1},
+            "grantLinksNoted": ["x"],
+            "opusProMigrationComplete": True,
+            "opusProMigrationTimestamp": 1730000000123,
+            "sonnet1m45MigrationComplete": True,
+            "hasResetAutoModeOptInForDefaultOffer": True,
+            "pluginUsage": {"plugin-a": {"count": 5, "lastUsed": 1730000000}},
+            "cachedExperimentData": {"e": 1},
+            "passesEligibilityCache": {"p": 1},
+            "clientDataCacheSlots": {"s": 1},
+            "groveConfigCache": {"g": 1},
+            "cachedFeatureFlagsAt": 123,
             "cachedStatsigGates": {"gate1": True},
             "cachedGrowthBookFeatures": {"feat1": "A"},
             "cachedGrowthBookFeaturesV2": {"feat2": "A"},
@@ -137,6 +152,16 @@ macos_process_paths() { return 0; }
         self.assertNotIn("cachedFeatureFlags", b_data)
         self.assertNotIn("cachedFeatureFlagsExtra", b_data)
         self.assertNotIn("orgModelDefaultCache", b_data)
+        for gone in ("projects", "seenNotifications", "grantLinksNoted",
+                     "opusProMigrationComplete", "opusProMigrationTimestamp",
+                     "sonnet1m45MigrationComplete", "hasResetAutoModeOptInForDefaultOffer",
+                     "pluginUsage", "cachedExperimentData",
+                     "passesEligibilityCache", "clientDataCacheSlots", "groveConfigCache",
+                     "cachedFeatureFlagsAt"):
+            self.assertNotIn(gone, b_data)
+        self.assertRegex(b_data["remoteControlMachineId"],
+                         r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+        self.assertNotEqual(b_data["remoteControlMachineId"], "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
         self.assertRegex(b_data["userID"], r"^[0-9a-f]{64}$")
         self.assertRegex(b_data["machineID"], r"^[0-9a-f]{64}$")
         self.assertNotEqual(b_data["userID"], uid_a)
@@ -152,6 +177,13 @@ macos_process_paths() { return 0; }
         self.assertEqual(a_restored["machineID"], mid_a)
         self.assertEqual(a_restored["oauthAccount"], {"emailAddress": "a@example.test"})
         self.assertEqual(a_restored["accountUuid"], "11111111-1111-1111-1111-111111111111")
+        self.assertEqual(a_restored["remoteControlMachineId"], "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+        self.assertEqual(a_restored["projects"], {"/Users/dev/proj-a": {"allowedTools": []}})
+        self.assertEqual(a_restored["seenNotifications"], {"n1": 1})
+        self.assertEqual(a_restored["opusProMigrationTimestamp"], 1730000000123)
+        self.assertEqual(a_restored["pluginUsage"], {"plugin-a": {"count": 5, "lastUsed": 1730000000}})
+        self.assertNotIn("cachedExperimentData", a_restored)
+        self.assertNotIn("passesEligibilityCache", a_restored)
 
     def test_peripheral_http_and_transient_caches_cleaned_on_switch(self):
         http_dir = self.home / "Library/HTTPStorages/com.anthropic.claudefordesktop"
@@ -162,6 +194,12 @@ macos_process_paths() { return 0; }
         http_bin.write_text("stale", encoding="utf-8")
         cookies_bin.parent.mkdir(parents=True)
         cookies_bin.write_text("stale", encoding="utf-8")
+        nsurl_cache = self.home / "Library/Caches/com.anthropic.claudefordesktop"
+        shipit = self.home / "Library/Caches/com.anthropic.claudefordesktop.ShipIt"
+        nsurl_cache.mkdir(parents=True)
+        (nsurl_cache / "Cache.db").write_text("stale", encoding="utf-8")
+        shipit.mkdir(parents=True)
+        (shipit / "update.plist").write_text("keep", encoding="utf-8")
 
         (self.base / "current").write_text("A\n", encoding="utf-8")
         (self.data / "Local Storage").mkdir()
@@ -183,6 +221,8 @@ macos_process_paths() { return 0; }
         self.assertFalse(http_dir.exists())
         self.assertFalse(http_bin.exists())
         self.assertFalse(cookies_bin.exists())
+        self.assertFalse(nsurl_cache.exists())
+        self.assertTrue((shipit / "update.plist").is_file())
         self.assertFalse((self.data / "Cache").exists())
         self.assertFalse((self.data / "Network Persistent State").exists())
         self.assertTrue((self.data / "IndexedDB/keep").is_file())

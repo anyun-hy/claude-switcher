@@ -64,8 +64,8 @@ kill() {
 }
 '''
         functions = "\n".join(function_source(name) for name in (
-            "cli_config_dir", "is_switcher_claude_wrapper", "resolve_real_claude_bin",
-            "prepare_cli_config_dir", "cli_pids", "quit_cli",
+            "cli_config_dir", "is_switcher_claude_wrapper", "ensure_claude_wrapper",
+            "resolve_real_claude_bin", "prepare_cli_config_dir", "cli_pids", "quit_cli",
             "cli_lock_acquire", "cli_lock_release", "run_cli"))
         return subprocess.run(
             ["/bin/bash", "-c", harness + "\n" + functions + "\n" + code],
@@ -196,17 +196,20 @@ kill() {
     def test_wrapper_script_avoids_recursion_and_blocks_auth_env(self):
         local_bin = self.home / ".local/bin"
         local_bin.mkdir(parents=True)
+        (local_bin / "claude-switch.sh").write_text("#!/bin/bash\n", encoding="utf-8")
         wrapper = local_bin / "claude"
-        wrapper.write_text((ROOT / "core/claude-wrapper.sh").read_text(encoding="utf-8"), encoding="utf-8")
-        wrapper.chmod(0o755)
         (self.base / "current").write_text("B", encoding="utf-8")
 
-        # Put ~/.local/bin before fakebin so PATH hits wrapper first; resolve_real_claude_bin must skip it.
+        # Put ~/.local/bin before fakebin: ensure_claude_wrapper self-heals missing wrapper byte-identically,
+        # and resolve_real_claude_bin skips it without recursion.
         result = self.run_shell(
             "run_cli --version",
             extra_env={"PATH": f"{local_bin}:{self.fakebin}:/usr/bin:/bin"},
         )
         self.assertEqual(result.returncode, 37, result.stdout + result.stderr)
+        self.assertTrue(wrapper.is_file())
+        self.assertEqual(wrapper.read_bytes(), (ROOT / "core/claude-wrapper.sh").read_bytes())
+        self.assertEqual(wrapper.stat().st_mode & 0o777, 0o755)
         self.assertTrue((self.fixture / "cli-called").exists())
 
         # Direct wrapper execution with external auth override must fail before touching core.
