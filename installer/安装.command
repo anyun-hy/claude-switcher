@@ -377,6 +377,17 @@ mkdir -p "$H/.local/bin" "$H/.claude-switcher" "$H/Library/Logs"
 cp "$REPO/core/claude-switch.sh" "$H/.local/bin/"
 cp "$REPO/core/stun-probe.py" "$H/.claude-switcher/"
 chmod +x "$H/.local/bin/claude-switch.sh"
+if [ -f "$REPO/core/claude-wrapper.sh" ]; then
+    if [ ! -e "$H/.local/bin/claude" ] && [ ! -L "$H/.local/bin/claude" ]; then
+        cp "$REPO/core/claude-wrapper.sh" "$H/.local/bin/claude"
+        chmod 755 "$H/.local/bin/claude"
+    elif [ -f "$H/.local/bin/claude" ] && [ ! -L "$H/.local/bin/claude" ] && head -n 5 "$H/.local/bin/claude" 2>/dev/null | grep -q 'claude-switcher-cli-wrapper'; then
+        cp "$REPO/core/claude-wrapper.sh" "$H/.local/bin/claude"
+        chmod 755 "$H/.local/bin/claude"
+    else
+        echo "ℹ️  检测到 $H/.local/bin/claude 已存在非切换器文件，已保留未覆盖"
+    fi
+fi
 # 写入探测到的客户端/代理组名/地区目标到独立配置文件,保持核心脚本与 SHA256SUMS 一致
 cat > "$H/.claude-switcher/config.env" <<EOF
 PROXY_MODE="$MODE"

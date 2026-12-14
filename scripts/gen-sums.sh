@@ -5,6 +5,7 @@ cd "$(dirname "$0")/.." || exit 1
 shasum -a 256 \
     core/claude-switch.sh \
     core/stun-probe.py \
+    core/claude-wrapper.sh \
     app/main.swift \
     scripts/build-app.sh \
     daemons/claude-bodyguard.sh \

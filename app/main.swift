@@ -2323,24 +2323,34 @@ final class VM: ObservableObject {
                 self.switchRequested = false; self.isBusy = false
                 return
             }
+            let wasArchived = self.archived.contains(target)
+            let prevArchived = self.archived
+            let prevStamps = self.stamps
             var extra = ""
-            if target != "A" && !self.archived.contains(target) {
+            if target != "A" && !wasArchived {
                 extra = "\(target) 号首次使用：请在打开的 Claude 里登录 \(target) 账号，登录一次即可。"
             }
             let unchanged = lines.contains { $0.hasPrefix("INFO:") }
             if unchanged { extra = "" }
-            self.current = target
-            self.phase = .done
-            self.banner = unchanged ? "当前已是账号 \(target)" : "已切换到账号 \(target)"
-            self.note = extra
-            self.switchRequested = false; self.isBusy = false
-            let hide = DispatchWorkItem { [weak self] in
-                guard let self = self, self.phase == .done, !self.isBusy else { return }
-                self.onSwitchCompleted?()
-                self.phase = .ready
+            // 切换过程中旧槽位刚完成归档落盘，立即重读一次 status 以刷新各卡槽已归档标记、体积与日期。
+            self.run(["status"], timeout: self.checkTimeout) { statusResult in
+                if !self.updateStatus(statusResult) {
+                    self.archived = prevArchived
+                    self.stamps = prevStamps
+                }
+                self.current = target
+                self.phase = .done
+                self.banner = unchanged ? "当前已是账号 \(target)" : "已切换到账号 \(target)"
+                self.note = extra
+                self.switchRequested = false; self.isBusy = false
+                let hide = DispatchWorkItem { [weak self] in
+                    guard let self = self, self.phase == .done, !self.isBusy else { return }
+                    self.onSwitchCompleted?()
+                    self.phase = .ready
+                }
+                self.hideAfterSwitch = hide
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2.2, execute: hide)
             }
-            self.hideAfterSwitch = hide
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2.2, execute: hide)
         }
     }
 }

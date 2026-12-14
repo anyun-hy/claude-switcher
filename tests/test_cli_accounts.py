@@ -51,6 +51,7 @@ class CliAccountTests(unittest.TestCase):
             env.update(extra_env)
         harness = r'''
 set -u
+log() { :; }
 check() {
     if [ "$INJECT" = "check_error" ]; then echo 'FAIL:audit'; return 1; fi
     if [ "$INJECT" = "change_account" ]; then echo B > "$BASE/current"; fi
@@ -63,7 +64,9 @@ kill() {
 }
 '''
         functions = "\n".join(function_source(name) for name in (
-            "cli_config_dir", "cli_pids", "quit_cli", "cli_lock_acquire", "cli_lock_release", "run_cli"))
+            "cli_config_dir", "is_switcher_claude_wrapper", "resolve_real_claude_bin",
+            "prepare_cli_config_dir", "cli_pids", "quit_cli",
+            "cli_lock_acquire", "cli_lock_release", "run_cli"))
         return subprocess.run(
             ["/bin/bash", "-c", harness + "\n" + functions + "\n" + code],
             env=env, text=True, capture_output=True, timeout=10)
@@ -76,22 +79,146 @@ kill() {
         self.assertEqual((self.fixture / "args").read_text().splitlines(), ["--print", "two words"])
         self.assertNotIn("AUDIT-OUTPUT", result.stdout)
 
-    def test_b_uses_private_mode_700_directory(self):
+    def test_b_uses_neutral_private_mode_700_directory(self):
+        for slot, expected_leaf in (("B", "ws-2"), ("C", "ws-3"), ("D", "ws-4")):
+            with self.subTest(slot=slot):
+                (self.base / "current").write_text(slot, encoding="utf-8")
+                result = self.run_shell("run_cli")
+                self.assertEqual(result.returncode, 37, result.stdout + result.stderr)
+                config = self.home / ".local/share/dev-spaces" / expected_leaf
+                actual = (self.fixture / "config-dir").read_text()
+                self.assertEqual(actual, str(config))
+                lower_rel = str(config.relative_to(self.home)).lower()
+                for forbidden in ("claude", "anthropic", "switcher", "profile", ".cache"):
+                    self.assertNotIn(forbidden, lower_rel)
+                self.assertEqual(config.stat().st_mode & 0o777, 0o700)
+                self.assertEqual(config.parent.stat().st_mode & 0o777, 0o700)
+
+    def test_legacy_cli_accounts_dir_sanitizes_rewrites_and_keeps_backup(self):
+        # Stub ps with no running CLI processes so migration is isolated from host processes
+        ps = self.fakebin / "ps"
+        ps.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        ps.chmod(0o755)
+
         (self.base / "current").write_text("B", encoding="utf-8")
+        legacy = self.base / "cli-accounts/B"
+        (legacy / "projects/demo").mkdir(parents=True)
+        (legacy / "plugins").mkdir(parents=True)
+        (legacy / "statsig").mkdir(parents=True)
+        (legacy / "cache").mkdir(parents=True)
+        (legacy / "ide").mkdir(parents=True)
+        (legacy / "statsig/gates.json").write_text('{"g":1}\n', encoding="utf-8")
+        (legacy / "cache/tmp").write_text("x", encoding="utf-8")
+        (legacy / ".claude.json").write_text('{"userID":"old"}\n', encoding="utf-8")
+        (legacy / "projects/demo/chat.jsonl").write_text(
+            f'{{"cwd":"/Users/dev/github/claude-switcher","cfg":"{legacy}/skills"}}\n',
+            encoding="utf-8",
+        )
+        (legacy / "settings.json").write_text(
+            f'{{"statusLine":"{legacy}/status.sh"}}\n',
+            encoding="utf-8",
+        )
+        (legacy / "plugins/installed_plugins.json").write_text(
+            f'{{"installPath":"{legacy}/plugins/p1"}}\n',
+            encoding="utf-8",
+        )
+        # Symlink pointing to ~/.claude-switcher root must be skipped safely
+        (legacy / "bad-link").symlink_to(self.base / "current")
+
         result = self.run_shell("run_cli")
         self.assertEqual(result.returncode, 37, result.stdout + result.stderr)
-        config = self.base / "cli-accounts/B"
-        self.assertEqual((self.fixture / "config-dir").read_text(), str(config))
-        self.assertEqual(config.stat().st_mode & 0o777, 0o700)
+
+        migrated = self.home / ".local/share/dev-spaces/ws-2"
+        self.assertTrue((migrated / "projects/demo/chat.jsonl").is_file())
+        # Normal repo name 'github/claude-switcher' preserved, hidden '/.claude-switcher/' rewritten
+        chat_text = (migrated / "projects/demo/chat.jsonl").read_text(encoding="utf-8")
+        self.assertIn("github/claude-switcher", chat_text)
+        self.assertNotIn("/.claude-switcher/", chat_text)
+        self.assertIn(f"{migrated}/skills", chat_text)
+
+        settings_text = (migrated / "settings.json").read_text(encoding="utf-8")
+        self.assertNotIn("/.claude-switcher/", settings_text)
+        self.assertIn(f"{migrated}/status.sh", settings_text)
+
+        plugins_text = (migrated / "plugins/installed_plugins.json").read_text(encoding="utf-8")
+        self.assertNotIn("/.claude-switcher/", plugins_text)
+        self.assertIn(f"{migrated}/plugins/p1", plugins_text)
+
+        # Transient/fingerprint items and unsafe symlinks stripped
+        self.assertFalse((migrated / "statsig").exists())
+        self.assertFalse((migrated / "cache").exists())
+        self.assertFalse((migrated / "ide").exists())
+        self.assertFalse((migrated / ".claude.json").exists())
+        self.assertFalse((migrated / "bad-link").exists())
+
+        # Original directory preserved as .migrated.bak (never deleted)
+        backup = self.base / "cli-accounts/B.migrated.bak"
+        self.assertTrue(backup.is_dir())
+        self.assertTrue((backup / "projects/demo/chat.jsonl").is_file())
+        self.assertFalse(legacy.exists())
+
+    def test_legacy_migration_blocked_when_cli_running_or_unrewritable_leak(self):
+        (self.base / "current").write_text("B", encoding="utf-8")
+        legacy = self.base / "cli-accounts/B"
+        legacy.mkdir(parents=True)
+        (legacy / "history.jsonl").write_text('{"ok":true}\n', encoding="utf-8")
+
+        # 1) Running CLI process blocks online migration to prevent concurrent corruption
+        ps = self.fakebin / "ps"
+        ps.write_text(f"#!/bin/sh\necho ' 999 {os.getuid()} claude claude'\n", encoding="utf-8")
+        ps.chmod(0o755)
+        blocked_running = self.run_shell("run_cli")
+        self.assertNotEqual(blocked_running.returncode, 0)
+        self.assertTrue(legacy.is_dir())
+        self.assertFalse((self.home / ".local/share/dev-spaces/ws-2").exists())
+
+        # 2) Unrewritable /.claude-switcher/ reference inside settings.json aborts atomic commit
+        ps.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (legacy / "settings.json").write_text(
+            f'{{"hook":"{self.base}/other-secret-hook.sh"}}\n',
+            encoding="utf-8",
+        )
+        blocked_leak = self.run_shell("run_cli")
+        self.assertNotEqual(blocked_leak.returncode, 0)
+        self.assertTrue(legacy.is_dir())
+        self.assertFalse((self.home / ".local/share/dev-spaces/ws-2").exists())
 
     def test_symlinked_account_directory_is_rejected(self):
         (self.base / "current").write_text("B", encoding="utf-8")
         (self.home / ".claude").mkdir()
-        (self.base / "cli-accounts").mkdir()
-        (self.base / "cli-accounts/B").symlink_to(self.home / ".claude", target_is_directory=True)
+        neutral_parent = self.home / ".local/share/dev-spaces"
+        neutral_parent.mkdir(parents=True)
+        (neutral_parent / "ws-2").symlink_to(self.home / ".claude", target_is_directory=True)
         result = self.run_shell("run_cli")
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse((self.fixture / "cli-called").exists())
+
+    def test_wrapper_script_avoids_recursion_and_blocks_auth_env(self):
+        local_bin = self.home / ".local/bin"
+        local_bin.mkdir(parents=True)
+        wrapper = local_bin / "claude"
+        wrapper.write_text((ROOT / "core/claude-wrapper.sh").read_text(encoding="utf-8"), encoding="utf-8")
+        wrapper.chmod(0o755)
+        (self.base / "current").write_text("B", encoding="utf-8")
+
+        # Put ~/.local/bin before fakebin so PATH hits wrapper first; resolve_real_claude_bin must skip it.
+        result = self.run_shell(
+            "run_cli --version",
+            extra_env={"PATH": f"{local_bin}:{self.fakebin}:/usr/bin:/bin"},
+        )
+        self.assertEqual(result.returncode, 37, result.stdout + result.stderr)
+        self.assertTrue((self.fixture / "cli-called").exists())
+
+        # Direct wrapper execution with external auth override must fail before touching core.
+        env = {
+            "PATH": f"{local_bin}:{self.fakebin}:/usr/bin:/bin",
+            "HOME": str(self.home),
+            "ANTHROPIC_API_KEY": "synthetic",
+            "LC_ALL": "C",
+        }
+        blocked = subprocess.run([str(wrapper)], env=env, text=True, capture_output=True, timeout=10)
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn("ANTHROPIC_API_KEY", blocked.stderr)
 
     def test_existing_operation_lock_blocks_launch(self):
         (self.base / "current").write_text("A", encoding="utf-8")

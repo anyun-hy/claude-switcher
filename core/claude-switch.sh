@@ -4406,6 +4406,7 @@ self_update() {
     UPDATE_COMMITTED=0
     core_replaced=0; had_core=0
     stun_replaced=0; had_stun=0
+    wrapper_replaced=0; had_wrapper=0
     cfg_replaced=0; had_cfg=0
     tmpd=""
 
@@ -4428,6 +4429,15 @@ self_update() {
             rm -f "$BASE/stun-probe.py.bak" 2>/dev/null || true
             stun_replaced=0
         fi
+        if [ "${wrapper_replaced:-0}" -eq 1 ]; then
+            if [ "${had_wrapper:-0}" -eq 1 ] && [ -f "$BIN/claude.bak" ]; then
+                install_staged "$BIN/claude.bak" "$BIN/claude" || rc=1
+            else
+                rm -f "$BIN/claude" 2>/dev/null || true
+            fi
+            rm -f "$BIN/claude.bak" 2>/dev/null || true
+            wrapper_replaced=0
+        fi
         if [ "${cfg_replaced:-0}" -eq 1 ]; then
             if [ "${had_cfg:-0}" -eq 1 ] && [ -f "$CONFIG_ENV.bak" ]; then
                 cp "$CONFIG_ENV.bak" "$CONFIG_ENV" 2>/dev/null || true
@@ -4444,7 +4454,7 @@ self_update() {
         if [ "${UPDATE_COMMITTED:-0}" -ne 1 ]; then
             rollback_update || true
         else
-            rm -f "$BASE/stun-probe.py.bak" "$CONFIG_ENV.bak" 2>/dev/null || true
+            rm -f "$BASE/stun-probe.py.bak" "$BIN/claude.bak" "$CONFIG_ENV.bak" 2>/dev/null || true
         fi
         [ -n "${tmpd:-}" ] && rm -rf "$tmpd" 2>/dev/null || true
         tmpd=""
@@ -4471,11 +4481,12 @@ self_update() {
     if [ ! -s "$NEW/SHA256SUMS" ]; then
         echo "FAIL:无法获取校验清单(SHA256SUMS),已中止"; cleanup_update; return 1
     fi
-    bad=0; saw_core=0; saw_stun=0; saw_app=0; saw_build=0; saw_guard_plist=0; bg_plist_sha=""
+    bad=0; saw_core=0; saw_stun=0; saw_wrapper=0; saw_app=0; saw_build=0; saw_guard_plist=0; bg_plist_sha=""
     while read -r sum rel; do
         [ -z "$sum" ] && continue
         [ "$rel" = "core/claude-switch.sh" ] && saw_core=1
         [ "$rel" = "core/stun-probe.py" ] && saw_stun=1
+        [ "$rel" = "core/claude-wrapper.sh" ] && saw_wrapper=1
         [ "$rel" = "app/main.swift" ] && saw_app=1
         [ "$rel" = "scripts/build-app.sh" ] && saw_build=1
         if [ "$rel" = "daemons/local.claude-bodyguard.plist" ]; then
@@ -4487,6 +4498,7 @@ self_update() {
     done < "$NEW/SHA256SUMS"
     if [ "$bad" -eq 1 ] || [ "$saw_core" -ne 1 ] \
         || { [ -f "$NEW/core/stun-probe.py" ] && [ "$saw_stun" -ne 1 ]; } \
+        || { [ -f "$NEW/core/claude-wrapper.sh" ] && [ "$saw_wrapper" -ne 1 ]; } \
         || { [ -f "$NEW/app/main.swift" ] && [ "$saw_app" -ne 1 ]; } \
         || { [ -f "$NEW/scripts/build-app.sh" ] && [ "$saw_build" -ne 1 ]; } \
         || { [ -f "$NEW/daemons/local.claude-bodyguard.plist" ] && [ "$saw_guard_plist" -ne 1 ]; }; then
@@ -4540,6 +4552,15 @@ self_update() {
         fi
     fi
 
+    wrapper_changed=0
+    if [ -f "$NEW/core/claude-wrapper.sh" ]; then
+        if [ ! -e "$BIN/claude" ] && [ ! -L "$BIN/claude" ]; then
+            wrapper_changed=1
+        elif [ -f "$BIN/claude" ] && [ ! -L "$BIN/claude" ] && is_switcher_claude_wrapper "$BIN/claude"; then
+            cmp -s "$BIN/claude" "$NEW/core/claude-wrapper.sh" || wrapper_changed=1
+        fi
+    fi
+
     APPDIR="/Library/Application Support/claude-switcher"
     DAEMON_DIR="${CLAUDE_SWITCHER_DAEMONS:-/Library/LaunchDaemons}"
     daemon_changed=0
@@ -4578,10 +4599,10 @@ self_update() {
     fi
 
     if [ "$auto" -eq 1 ]; then
-        if [ "$core_changed" -eq 0 ] && [ "$stun_changed" -eq 0 ]; then
+        if [ "$core_changed" -eq 0 ] && [ "$stun_changed" -eq 0 ] && [ "$wrapper_changed" -eq 0 ]; then
             UPDATE_COMMITTED=1; echo "OK:已是最新版本"; cleanup_update; return 0
         fi
-    elif [ "$core_changed" -eq 0 ] && [ "$stun_changed" -eq 0 ] && [ "$app_changed" -eq 0 ] && { [ "$daemon_changed" -eq 0 ] || { [ "$check" -eq 0 ] && [ "$gui" -eq 0 ]; }; }; then
+    elif [ "$core_changed" -eq 0 ] && [ "$stun_changed" -eq 0 ] && [ "$wrapper_changed" -eq 0 ] && [ "$app_changed" -eq 0 ] && { [ "$daemon_changed" -eq 0 ] || { [ "$check" -eq 0 ] && [ "$gui" -eq 0 ]; }; }; then
         UPDATE_COMMITTED=1; echo "OK:已是最新版本"; cleanup_update; return 0
     fi
 
@@ -4661,6 +4682,19 @@ self_update() {
             echo "FAIL:无法写入 STUN 探针,已自动回滚"; cleanup_update; return 1
         fi
         stun_replaced=1
+    fi
+
+    if [ "$wrapper_changed" -eq 1 ]; then
+        if [ -f "$BIN/claude" ]; then
+            if ! cp "$BIN/claude" "$BIN/claude.bak"; then
+                echo "FAIL:备份 CLI 包装脚本失败,已中止"; cleanup_update; return 1
+            fi
+            had_wrapper=1
+        fi
+        if ! install_staged "$NEW/core/claude-wrapper.sh" "$BIN/claude"; then
+            echo "FAIL:无法写入 CLI 包装脚本,已自动回滚"; cleanup_update; return 1
+        fi
+        wrapper_replaced=1
     fi
 
     # 3. 先跑更新后自检(在替换 App 或提权同步守护之前执行,保证自检失败时无需回滚系统目录与 App)
@@ -4820,7 +4854,12 @@ fingerprint() {
 # Claude Code CLI 体检:只读检测安装方式/版本/多份安装冲突,不执行卸载或重装
 cli_info() {
     echo "# Claude Code CLI 体检 $(date '+%F %T')"
-    path=$(command -v claude 2>/dev/null)
+    if is_switcher_claude_wrapper "$HOME/.local/bin/claude"; then
+        echo "CLI包装器=ok:$HOME/.local/bin/claude"
+    else
+        echo "CLI包装器=info:未安装(可选安装 ~/.local/bin/claude 以便 IDE 与子进程自动按槽位隔离)"
+    fi
+    path=$(resolve_real_claude_bin 2>/dev/null)
     if [ -n "$path" ]; then
         real=$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$path" 2>/dev/null || echo "$path")
         ver=$(perl -e 'alarm 4; exec @ARGV' "$real" --version 2>/dev/null | head -1)
@@ -5045,21 +5084,299 @@ status() {
 }
 
 quit_claude() {
-    pgrep -f "/Applications/Claude.app/Contents/MacOS/Claude" >/dev/null 2>&1 || return 0
-    osascript -e 'tell application "Claude" to quit' >/dev/null 2>&1
-    for i in $(seq 1 15); do
-        pgrep -f "/Applications/Claude.app/Contents/MacOS/Claude" >/dev/null 2>&1 || return 0
-        sleep 1
-    done
-    return 1
+    local main_wait="${CLAUDE_SWITCHER_QUIT_TIMEOUT:-15}"
+    local helper_grace="${CLAUDE_SWITCHER_HELPER_GRACE:-3}"
+    local helper_wait="${CLAUDE_SWITCHER_HELPER_TIMEOUT:-5}"
+    local uid paths targets kind pid path owner live i has_main has_helper
+
+    _claude_desktop_scan() {
+        has_main=0; has_helper=0; targets=""
+        if paths=$(macos_process_paths 2>/dev/null) && targets=$(claude_desktop_processes "$paths" targets 2>/dev/null); then
+            [[ $'\n'$targets == *$'\nmain\t'* ]] && has_main=1
+            [[ $'\n'$targets == *$'\nhelper\t'* ]] && has_helper=1
+            return 0
+        fi
+        # Fallback when libproc enumeration is unavailable (e.g., restricted test env)
+        if pgrep -f "/Applications/Claude.app/Contents/MacOS/Claude" >/dev/null 2>&1; then
+            has_main=1
+        fi
+        return 0
+    }
+
+    _claude_desktop_scan
+    if [ "$has_main" -eq 0 ] && [ "$has_helper" -eq 0 ]; then
+        return 0
+    fi
+
+    if [ "$has_main" -eq 1 ]; then
+        osascript -e 'tell application "Claude" to quit' >/dev/null 2>&1 || true
+        for i in $(seq 1 "$main_wait"); do
+            _claude_desktop_scan
+            [ "$has_main" -eq 0 ] && break
+            sleep 1
+        done
+        _claude_desktop_scan
+        [ "$has_main" -eq 0 ] || return 1
+    fi
+
+    if [ "$has_helper" -eq 1 ]; then
+        for i in $(seq 1 "$helper_grace"); do
+            _claude_desktop_scan
+            [ "$has_helper" -eq 0 ] && return 0
+            sleep 1
+        done
+        uid=$(id -u) || return 1
+        while IFS=$'\t' read -r kind pid path; do
+            [ "$kind" = "helper" ] || continue
+            [ -n "$pid" ] || continue
+            owner=$(ps -p "$pid" -o uid= 2>/dev/null) || continue
+            [ "${owner//[[:space:]]/}" = "$uid" ] || continue
+            live=$(macos_process_paths "$pid" 2>/dev/null) || continue
+            [ "$live" = "$pid"$'\t'"$path" ] || continue
+            kill -TERM "$pid" 2>/dev/null || true
+        done <<< "$targets"
+        for i in $(seq 1 "$helper_wait"); do
+            _claude_desktop_scan
+            [ "$has_main" -eq 0 ] && [ "$has_helper" -eq 0 ] && return 0
+            sleep 1
+        done
+        _claude_desktop_scan
+        [ "$has_main" -eq 0 ] && [ "$has_helper" -eq 0 ] || return 1
+    fi
+    return 0
 }
 
 cli_config_dir() {
     case "${1:-}" in
         A) printf '%s\n' "$HOME/.claude" ;;
-        B|C|D) printf '%s\n' "$BASE/cli-accounts/$1" ;;
+        B) printf '%s\n' "$HOME/.local/share/dev-spaces/ws-2" ;;
+        C) printf '%s\n' "$HOME/.local/share/dev-spaces/ws-3" ;;
+        D) printf '%s\n' "$HOME/.local/share/dev-spaces/ws-4" ;;
         *) return 1 ;;
     esac
+}
+
+is_switcher_claude_wrapper() {
+    local f="${1:-}"
+    [ -f "$f" ] || return 1
+    head -n 5 "$f" 2>/dev/null | grep -q 'claude-switcher-cli-wrapper'
+}
+
+resolve_real_claude_bin() {
+    local wrapper_path="$HOME/.local/bin/claude"
+    local wrapper_real="" dir cand cand_real
+    if [ -e "$wrapper_path" ]; then
+        wrapper_real=$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$wrapper_path" 2>/dev/null || printf '%s' "$wrapper_path")
+    fi
+    local old_ifs="$IFS"
+    IFS=':'
+    for dir in $PATH; do
+        [ -n "$dir" ] || continue
+        cand="${dir%/}/claude"
+        [ -f "$cand" ] && [ -x "$cand" ] || continue
+        if is_switcher_claude_wrapper "$cand"; then
+            continue
+        fi
+        if [ -n "$wrapper_real" ]; then
+            cand_real=$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$cand" 2>/dev/null || printf '%s' "$cand")
+            [ "$cand_real" = "$wrapper_real" ] && continue
+        fi
+        IFS="$old_ifs"
+        printf '%s\n' "$cand"
+        return 0
+    done
+    IFS="$old_ifs"
+    local native_root="$HOME/.local/share/claude/versions"
+    if [ -d "$native_root" ]; then
+        local latest
+        latest=$(find "$native_root" -maxdepth 1 -mindepth 1 -type f -perm -u+x 2>/dev/null \
+            | awk -F/ '{print $NF "\t" $0}' | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1 | cut -f2-)
+        if [ -n "$latest" ] && [ -x "$latest" ] && ! is_switcher_claude_wrapper "$latest"; then
+            printf '%s\n' "$latest"
+            return 0
+        fi
+    fi
+    return 1
+}
+
+prepare_cli_config_dir() {
+    local slot="${1:-}" dir root legacy active_pids rc=0 msg=""
+    dir=$(cli_config_dir "$slot") || return 1
+    [ "$slot" = "A" ] && return 0
+    root="$HOME/.local/share/dev-spaces"
+    for p in "$HOME/.local" "$HOME/.local/share" "$root" "$dir"; do
+        if [ -L "$p" ]; then
+            echo "FAIL:CLI 账号目录或其父目录不能是符号链接"
+            return 1
+        fi
+    done
+    mkdir -p "$HOME/.local/share" "$root" || { echo "FAIL:无法创建 CLI 工作区目录"; return 1; }
+    chmod 700 "$root" || { echo "FAIL:无法保护 CLI 工作区目录"; return 1; }
+
+    legacy="$BASE/cli-accounts/$slot"
+    if [ ! -e "$dir" ] && [ -d "$legacy" ]; then
+        if [ -L "$legacy" ] || [ -L "$BASE/cli-accounts" ]; then
+            echo "FAIL:旧 CLI 账号目录不能是符号链接，拒绝自动迁移"
+            return 1
+        fi
+        active_pids=$(cli_pids 2>/dev/null || true)
+        if [ -n "${active_pids//[[:space:]]/}" ]; then
+            echo "FAIL:检测到正在运行的 Claude Code CLI 进程，为防止会话损坏已暂停旧目录迁移；请先退出所有 CLI 后重试"
+            return 1
+        fi
+        msg=$(python3 - "$slot" "$legacy" "$dir" "$BASE" <<'PY' 2>&1
+import os
+import shutil
+import stat
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+slot, legacy_arg, target_arg, base_arg = sys.argv[1:5]
+legacy = Path(legacy_arg)
+target = Path(target_arg)
+base = Path(base_arg)
+
+SKIP_TOP_NAMES = {"statsig", "cache", "ide", ".claude.json", ".claude.json.backup"}
+TEXT_SUFFIXES = {".json", ".jsonl", ".md", ".txt", ".toml", ".yaml", ".yml", ".sh"}
+MAX_REWRITE_BYTES = 64 * 1024 * 1024
+
+legacy_str = str(legacy)
+try:
+    legacy_real = str(legacy.resolve())
+except OSError:
+    legacy_real = legacy_str
+target_str = str(target)
+base_marker = "/.claude-switcher/"
+
+
+def fail(text):
+    print(f"FAIL:{text}")
+    raise SystemExit(1)
+
+
+if target.exists() or target.is_symlink():
+    fail("目标目录已存在，取消迁移")
+
+stage = Path(tempfile.mkdtemp(prefix=f".stage-{target.name}-", dir=str(target.parent)))
+os.chmod(stage, 0o700)
+
+try:
+    for root_dir, dirs, files in os.walk(legacy, topdown=True, followlinks=False):
+        root_path = Path(root_dir)
+        rel_root = root_path.relative_to(legacy)
+        dst_root = stage / rel_root if str(rel_root) != "." else stage
+        dst_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(dst_root, 0o700)
+
+        kept_dirs = []
+        for d in dirs:
+            if str(rel_root) == "." and (d in SKIP_TOP_NAMES or d.startswith(".claude.json.")):
+                continue
+            src_d = root_path / d
+            dst_d = dst_root / d
+            if src_d.is_symlink():
+                link_to = os.readlink(src_d)
+                rewritten = link_to.replace(legacy_real, target_str).replace(legacy_str, target_str)
+                if base_marker in rewritten or rewritten.endswith("/.claude-switcher"):
+                    print(f"WARN:跳过指向切换器内部目录的符号链接: {rel_root / d}")
+                    continue
+                os.symlink(rewritten, dst_d)
+                continue
+            kept_dirs.append(d)
+        dirs[:] = kept_dirs
+
+        for f in files:
+            if str(rel_root) == "." and (f in SKIP_TOP_NAMES or f.startswith(".claude.json.")):
+                continue
+            src_f = root_path / f
+            dst_f = dst_root / f
+            if src_f.is_symlink():
+                link_to = os.readlink(src_f)
+                rewritten = link_to.replace(legacy_real, target_str).replace(legacy_str, target_str)
+                if base_marker in rewritten or rewritten.endswith("/.claude-switcher"):
+                    print(f"WARN:跳过指向切换器内部目录的符号链接: {rel_root / f}")
+                    continue
+                os.symlink(rewritten, dst_f)
+                continue
+
+            st = src_f.lstat()
+            if not stat.S_ISREG(st.st_mode):
+                continue
+
+            rewritten_done = False
+            if src_f.suffix.lower() in TEXT_SUFFIXES and st.st_size <= MAX_REWRITE_BYTES:
+                try:
+                    raw_text = src_f.read_text(encoding="utf-8")
+                    new_text = raw_text.replace(legacy_real, target_str).replace(legacy_str, target_str)
+                    dst_f.write_text(new_text, encoding="utf-8")
+                    rewritten_done = True
+                except UnicodeDecodeError:
+                    rewritten_done = False
+
+            if not rewritten_done:
+                shutil.copy2(src_f, dst_f, follow_symlinks=False)
+
+            exec_bit = 0o700 if (st.st_mode & 0o100) else 0o600
+            os.chmod(dst_f, exec_bit)
+
+    # Zero-leak verification on config & plugin manifests (must not reference /.claude-switcher/)
+    critical_files = [stage / "settings.json", stage / "settings.local.json"]
+    plugins_dir = stage / "plugins"
+    if plugins_dir.is_dir():
+        critical_files.extend(plugins_dir.rglob("*.json"))
+    for cf in critical_files:
+        if cf.is_file() and not cf.is_symlink():
+            content = cf.read_text(encoding="utf-8", errors="ignore")
+            if base_marker in content:
+                fail(f"配置文件 {cf.name} 仍包含 /.claude-switcher/ 路径引用，为防关联已中止自动迁移，请手动检查")
+
+    os.chmod(stage, 0o700)
+    os.replace(stage, target)
+
+    backup = legacy.parent / f"{slot}.migrated.bak"
+    if backup.exists() or backup.is_symlink():
+        backup = legacy.parent / f"{slot}.migrated.{int(time.time())}.bak"
+    os.replace(legacy, backup)
+    print(f"OK:migrated:{backup}")
+except SystemExit:
+    shutil.rmtree(stage, ignore_errors=True)
+    raise
+except Exception as exc:
+    shutil.rmtree(stage, ignore_errors=True)
+    fail(f"旧 CLI 配置目录净化迁移异常({exc.__class__.__name__})")
+PY
+) || rc=$?
+        if [ "$rc" -ne 0 ]; then
+            log "FAIL:槽位 $slot 旧 CLI 目录迁移被拦截或失败"
+            [ -n "$msg" ] && printf '%s\n' "$msg"
+            return 1
+        fi
+        while IFS= read -r line; do
+            case "$line" in
+                WARN:*) log "$line" ;;
+                OK:migrated:*) log "已将槽位 $slot 的旧 CLI 配置净化迁移至中性目录，原目录备份保留于 ${line#OK:migrated:}" ;;
+            esac
+        done <<< "$msg"
+    elif [ -e "$dir" ] && [ -d "$legacy" ] && [ ! -L "$legacy" ]; then
+        log "WARN:槽位 $slot 同时存在新旧 CLI 配置目录，当前使用中性目录；旧目录保留未动: $legacy"
+    fi
+
+    mkdir -p "$dir" || { echo "FAIL:无法创建 CLI 工作区目录"; return 1; }
+    chmod 700 "$dir" || { echo "FAIL:无法保护 CLI 工作区目录"; return 1; }
+    return 0
+}
+
+write_current_slot() {
+    local slot="${1:-}" tmp
+    mkdir -p "$BASE" || return 1
+    tmp=$(mktemp "$BASE/.current.XXXXXXXX") || return 1
+    if ! printf '%s\n' "$slot" > "$tmp" || ! mv -f "$tmp" "$BASE/current"; then
+        rm -f "$tmp" 2>/dev/null || true
+        return 1
+    fi
+    return 0
 }
 
 cli_pids() {
@@ -5282,7 +5599,7 @@ run_cli() {
         echo "FAIL:CLAUDE_CONFIG_DIR 与当前账号不一致，请修正后重试"
         return 1
     fi
-    cli_path=$(command -v claude) || { echo "FAIL:未找到 Claude Code CLI"; return 1; }
+    cli_path=$(resolve_real_claude_bin) || { echo "FAIL:未找到 Claude Code CLI"; return 1; }
     case "$cli_path" in
         /*) ;;
         *) echo "FAIL:无法解析 Claude Code CLI 的真实路径"; return 1 ;;
@@ -5290,12 +5607,7 @@ run_cli() {
     audit=$(check) || { printf '%s\n' "$audit" >&2; echo "FAIL:环境审计未通过，已阻止启动 Claude Code"; return 1; }
     [ "$(cat "$BASE/current")" = "$cur" ] || { echo "FAIL:审计期间账号已变化，请重新启动 Claude Code"; return 1; }
     if [ "$cur" != "A" ]; then
-        if [ -L "$BASE/cli-accounts" ] || [ -L "$dir" ]; then
-            echo "FAIL:CLI 账号目录不能是符号链接"
-            return 1
-        fi
-        mkdir -p "$BASE/cli-accounts" "$dir" || { echo "FAIL:无法创建 CLI 账号目录"; return 1; }
-        chmod 700 "$BASE/cli-accounts" "$dir" || { echo "FAIL:无法保护 CLI 账号目录"; return 1; }
+        prepare_cli_config_dir "$cur" || return 1
     fi
     CLAUDE_CONFIG_DIR="$dir" "$cli_path" "$@" &
     pid=$!
@@ -5343,10 +5655,552 @@ EOF
     PRUNED_VERSIONS="$pruned"
 }
 
+# ---------- ~/.claude.json 按槽位身份轮换与关联缓存清洗 ----------
+rotate_claude_json() {
+    local action="${1:-}" slot="${2:-}"
+    local rc=0 msg=""
+    msg=$(python3 - "$action" "$slot" "$HOME/.claude.json" "$BASE/identities" <<'PY' 2>&1
+import json
+import os
+import re
+import secrets
+import sys
+import tempfile
+from pathlib import Path
+
+action, slot, root_arg, id_dir_arg = sys.argv[1:5]
+root_path = Path(root_arg)
+id_dir = Path(id_dir_arg)
+slot_path = id_dir / f"{slot}.json"
+
+IDENTITY_KEYS = (
+    "oauthAccount",
+    "userID",
+    "machineID",
+    "firstStartTime",
+    "accountUuid",
+    "organizationUuid",
+    "claudeAiOauth",
+)
+PURGE_EXACT = {"cachedStatsigGates", "orgModelDefaultCache"}
+PURGE_PREFIXES = ("cachedGrowthBookFeatures", "cachedFeatureFlags")
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def fail(text):
+    print(f"FAIL:{text}")
+    raise SystemExit(1)
+
+
+def reject_symlink(path, label):
+    if path.is_symlink():
+        fail(f"{label} 不能是符号链接")
+
+
+def atomic_write_json(path, payload):
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    reject_symlink(path.parent, str(path.parent))
+    reject_symlink(path, str(path))
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+        os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, str(path))
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def load_json_obj(path, label, allow_missing=False):
+    reject_symlink(path, label)
+    if not path.exists():
+        if allow_missing:
+            return None
+        fail(f"{label} 不存在")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        fail(f"{label} JSON 解析失败，已保留现场")
+    if not isinstance(data, dict):
+        fail(f"{label} 根节点不是 JSON 对象，已保留现场")
+    return data
+
+
+def unique_hex64(used):
+    while True:
+        cand = secrets.token_hex(32)
+        if cand not in used:
+            used.add(cand)
+            return cand
+
+
+reject_symlink(id_dir, "身份快照目录")
+
+if action == "archive":
+    root_data = load_json_obj(root_path, "~/.claude.json", allow_missing=True)
+    if root_data is None:
+        raise SystemExit(0)
+    ident = {k: root_data[k] for k in IDENTITY_KEYS if k in root_data}
+    id_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(id_dir, 0o700)
+    atomic_write_json(slot_path, ident)
+    print(f"OK:archived:{slot}")
+elif action == "load":
+    root_data = load_json_obj(root_path, "~/.claude.json", allow_missing=True)
+    if root_data is None:
+        root_data = {}
+    for k in list(root_data.keys()):
+        if k in IDENTITY_KEYS or k in PURGE_EXACT or any(k.startswith(p) for p in PURGE_PREFIXES):
+            root_data.pop(k, None)
+
+    used_user_ids = set()
+    used_machine_ids = set()
+    if id_dir.is_dir():
+        for other in id_dir.glob("*.json"):
+            if other.stem == slot or other.is_symlink():
+                continue
+            try:
+                odata = json.loads(other.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(odata, dict):
+                uid = odata.get("userID")
+                mid = odata.get("machineID")
+                if isinstance(uid, str) and uid:
+                    used_user_ids.add(uid)
+                if isinstance(mid, str) and mid:
+                    used_machine_ids.add(mid)
+
+    ident = load_json_obj(slot_path, f"槽位 {slot} 身份快照", allow_missing=True)
+    if ident is None:
+        ident = {}
+
+    cur_uid = ident.get("userID")
+    if not (isinstance(cur_uid, str) and HEX64_RE.match(cur_uid) and cur_uid not in used_user_ids):
+        ident["userID"] = unique_hex64(used_user_ids)
+    cur_mid = ident.get("machineID")
+    if not (isinstance(cur_mid, str) and HEX64_RE.match(cur_mid) and cur_mid not in used_machine_ids):
+        ident["machineID"] = unique_hex64(used_machine_ids)
+
+    for k in IDENTITY_KEYS:
+        if k in ident:
+            root_data[k] = ident[k]
+
+    id_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(id_dir, 0o700)
+    atomic_write_json(slot_path, ident)
+    atomic_write_json(root_path, root_data)
+    print(f"OK:loaded:{slot}")
+else:
+    fail("未知的身份轮换操作")
+PY
+) || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        log "FAIL:~/.claude.json 身份轮换($action/$slot)失败"
+        [ -n "$msg" ] && printf '%s\n' "$msg"
+        return 1
+    fi
+    log "已轮换 ~/.claude.json 身份状态($action/$slot)"
+    return 0
+}
+
+# ---------- 清理 macOS 外围 HTTP 缓存与 Electron 瞬态缓存 ----------
+cleanup_peripheral_caches() {
+    local target
+    for target in \
+        "$HOME/Library/HTTPStorages/com.anthropic.claudefordesktop" \
+        "$HOME/Library/HTTPStorages/com.anthropic.claudefordesktop.binarycookies" \
+        "$HOME/Library/Cookies/com.anthropic.claudefordesktop.binarycookies"; do
+        [ -e "$target" ] || continue
+        if [ -L "$target" ]; then
+            log "WARN:跳过符号链接外围缓存: $target"
+            continue
+        fi
+        rm -rf -- "$target" 2>/dev/null || log "WARN:清理外围 HTTP 缓存失败: $target"
+    done
+    return 0
+}
+
+cleanup_transient_data_caches() {
+    local where="$1" rel target
+    [ -d "$where" ] || return 0
+    for rel in \
+        "Cache" \
+        "Code Cache" \
+        "GPUCache" \
+        "DawnCache" \
+        "DawnGraphiteCache" \
+        "DawnWebGPUCache" \
+        "Service Worker" \
+        "Network Persistent State"; do
+        target="$where/$rel"
+        [ -e "$target" ] || continue
+        if [ -L "$target" ]; then
+            log "WARN:跳过符号链接瞬态缓存: $rel"
+            continue
+        fi
+        rm -rf -- "$target" 2>/dev/null || log "WARN:清理瞬态缓存失败: $rel"
+    done
+    return 0
+}
+
+# ---------- 原地换号防覆写门禁 ----------
+guard_in_place_relogin() {
+    local cur="$1" rc=0 msg=""
+    msg=$(python3 - "$cur" "$DATA/config.json" "$BASE/accounts/$cur/config.json" <<'PY' 2>&1
+import json
+import sys
+from pathlib import Path
+
+slot, live_arg, archived_arg = sys.argv[1:4]
+
+
+def read_uuid(path_str):
+    p = Path(path_str)
+    if not p.is_file() or p.is_symlink():
+        return ""
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    val = data.get("lastKnownAccountUuid")
+    return val.strip() if isinstance(val, str) else ""
+
+
+live_uuid = read_uuid(live_arg)
+archived_uuid = read_uuid(archived_arg)
+if live_uuid and archived_uuid and live_uuid != archived_uuid:
+    print(f"FAIL:检测到当前登录账号与槽位 {slot} 已存档账号不一致（疑似应用内原地换号），已拒绝覆写原槽位存档以防丢号")
+    raise SystemExit(1)
+raise SystemExit(0)
+PY
+) || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        log "FAIL:原地换号防覆写门禁拦截槽位 $cur"
+        [ -n "$msg" ] && printf '%s\n' "$msg"
+        return 1
+    fi
+    return 0
+}
+
+# ---------- 设备指纹去重与 ant-device-registry.json 单槽修剪 ----------
+dedupe_and_prune_device_identity() {
+    local outgoing="$1" incoming="$2" out="" line
+    [ -d "$incoming" ] || return 0
+    out=$(python3 - "$outgoing" "$incoming" <<'PY' 2>&1
+import json
+import os
+import re
+import sys
+import tempfile
+from pathlib import Path
+
+out_dir = Path(sys.argv[1]) if sys.argv[1] else None
+in_dir = Path(sys.argv[2])
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+
+def read_stripped(path):
+    if not path or not path.is_file() or path.is_symlink():
+        return ""
+    try:
+        return path.read_text(encoding="utf-8", errors="ignore").strip()
+    except OSError:
+        return ""
+
+
+def read_ccd_salt(path):
+    raw = read_stripped(path)
+    if not raw:
+        return ("", "")
+    try:
+        data = json.loads(raw)
+        if isinstance(data, dict) and isinstance(data.get("salt"), str) and data["salt"].strip():
+            return ("salt", data["salt"].strip())
+    except ValueError:
+        pass
+    return ("raw", raw)
+
+
+def atomic_write_json(path, payload):
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+        os.replace(tmp_name, str(path))
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+if out_dir and out_dir.is_dir():
+    out_did = read_stripped(out_dir / "ant-did")
+    in_did_path = in_dir / "ant-did"
+    in_did = read_stripped(in_did_path)
+    if out_did and in_did and out_did == in_did:
+        try:
+            in_did_path.unlink()
+            print("WARN:检测到进出两槽 ant-did 碰撞，已删除目标副本 ant-did 以便重生成")
+        except OSError:
+            print("WARN:删除碰撞的 ant-did 失败")
+
+    out_ccd_kind, out_ccd_val = read_ccd_salt(out_dir / "ccd-ids.json")
+    in_ccd_path = in_dir / "ccd-ids.json"
+    in_ccd_kind, in_ccd_val = read_ccd_salt(in_ccd_path)
+    if out_ccd_val and in_ccd_val and out_ccd_kind == in_ccd_kind and out_ccd_val == in_ccd_val:
+        try:
+            in_ccd_path.unlink()
+            print("WARN:检测到进出两槽 ccd-ids.json 碰撞，已删除目标副本 ccd-ids.json 以便重生成")
+        except OSError:
+            print("WARN:删除碰撞的 ccd-ids.json 失败")
+
+# Prune ant-device-registry.json to only keep target slot's single lastKnownAccountUuid
+target_uuid = ""
+cfg_path = in_dir / "config.json"
+if cfg_path.is_file() and not cfg_path.is_symlink():
+    try:
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        if isinstance(cfg, dict) and isinstance(cfg.get("lastKnownAccountUuid"), str):
+            target_uuid = cfg["lastKnownAccountUuid"].strip()
+    except (OSError, ValueError):
+        pass
+
+reg_path = in_dir / "ant-device-registry.json"
+if reg_path.is_file() and not reg_path.is_symlink():
+    try:
+        reg = json.loads(reg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        print("WARN:ant-device-registry.json 解析失败，已保守跳过修剪")
+        raise SystemExit(0)
+
+    def prune_uuid_dict(d):
+        uuid_keys = [k for k in d.keys() if isinstance(k, str) and UUID_RE.match(k)]
+        if not uuid_keys:
+            return False, d
+        changed = False
+        new_d = {}
+        for k, v in d.items():
+            if isinstance(k, str) and UUID_RE.match(k):
+                if target_uuid and k == target_uuid:
+                    new_d[k] = v
+                else:
+                    changed = True
+            else:
+                new_d[k] = v
+        return changed, new_d
+
+    def prune_uuid_list(lst):
+        uuid_fields = ("lastKnownAccountUuid", "accountUuid", "account_uuid", "uuid")
+        has_account_items = any(
+            isinstance(item, dict) and any(isinstance(item.get(f), str) and UUID_RE.match(item[f]) for f in uuid_fields)
+            for item in lst
+        )
+        if not has_account_items:
+            return False, lst
+        new_lst = []
+        changed = False
+        for item in lst:
+            if isinstance(item, dict):
+                item_uuid = ""
+                for f in uuid_fields:
+                    val = item.get(f)
+                    if isinstance(val, str) and UUID_RE.match(val):
+                        item_uuid = val
+                        break
+                if item_uuid:
+                    if target_uuid and item_uuid == target_uuid:
+                        new_lst.append(item)
+                    else:
+                        changed = True
+                    continue
+            new_lst.append(item)
+        return changed, new_lst
+
+    changed_any = False
+    recognized = False
+    if isinstance(reg, dict):
+        c, reg = prune_uuid_dict(reg)
+        if c or any(isinstance(k, str) and UUID_RE.match(k) for k in reg.keys()):
+            recognized = True
+            changed_any = changed_any or c
+        for container_key in ("accounts", "devices", "entries", "registry", "byAccount"):
+            sub = reg.get(container_key)
+            if isinstance(sub, dict):
+                sc, new_sub = prune_uuid_dict(sub)
+                if sc or any(isinstance(k, str) and UUID_RE.match(k) for k in sub.keys()):
+                    recognized = True
+                    if sc:
+                        reg[container_key] = new_sub
+                        changed_any = True
+            elif isinstance(sub, list):
+                sc, new_sub = prune_uuid_list(sub)
+                if sc or any(isinstance(x, dict) for x in sub):
+                    recognized = True
+                    if sc:
+                        reg[container_key] = new_sub
+                        changed_any = True
+    elif isinstance(reg, list):
+        c, reg = prune_uuid_list(reg)
+        if c or any(isinstance(x, dict) for x in reg):
+            recognized = True
+            changed_any = c
+
+    if changed_any:
+        atomic_write_json(reg_path, reg)
+        print("INFO:已修剪 ant-device-registry.json，仅保留当前槽位账号记录")
+    elif not recognized and reg:
+        print("WARN:ant-device-registry.json 结构未识别，已保守跳过修剪")
+PY
+) || true
+    while IFS= read -r line; do
+        [ -n "$line" ] && log "$line"
+    done <<< "$out"
+    return 0
+}
+
+# ---------- ~/.claude 目录按槽位原子归档/还原与瞬态缓存清理 ----------
+cleanup_dot_claude_caches() {
+    local where="$1" rel target
+    [ -d "$where" ] && [ ! -L "$where" ] || return 0
+    for rel in "cache" "ide"; do
+        target="$where/$rel"
+        [ -e "$target" ] || continue
+        if [ -L "$target" ]; then
+            log "WARN:跳过符号链接 ~/.claude 瞬态项: $rel"
+            continue
+        fi
+        rm -rf -- "$target" 2>/dev/null || log "WARN:清理 ~/.claude/$rel 失败"
+    done
+    return 0
+}
+
+preflight_dot_claude_archive() {
+    local cur="$1" dot_src="$HOME/.claude" store_root="$BASE/claude-home"
+    if [ -L "$dot_src" ] || [ -L "$store_root" ] || [ -L "$store_root/$cur" ]; then
+        echo "FAIL:~/.claude 或其归档目录不能是符号链接"
+        log "FAIL:账号$cur 的 ~/.claude 或归档目录存在符号链接，已拒绝归档"
+        return 1
+    fi
+    if [ -e "$store_root/$cur.new" ] || [ -L "$store_root/$cur.new" ] \
+        || [ -e "$store_root/$cur.previous" ] || [ -L "$store_root/$cur.previous" ]; then
+        echo "FAIL:账号$cur 的 ~/.claude 存在待恢复快照，拒绝覆盖"
+        log "FAIL:账号$cur 的 ~/.claude 存在待恢复快照，拒绝覆盖"
+        return 1
+    fi
+    return 0
+}
+
+archive_dot_claude() {
+    local cur="$1" dot_src="$HOME/.claude" store_root="$BASE/claude-home"
+    local staged current previous moved=0 had_old=0
+    preflight_dot_claude_archive "$cur" || return 1
+    [ -d "$dot_src" ] || return 0
+
+    cleanup_dot_claude_caches "$dot_src"
+    mkdir -p "$store_root" && chmod 700 "$store_root" || {
+        log "FAIL:无法创建 ~/.claude 归档目录"
+        return 1
+    }
+    staged="$store_root/$cur.new"
+    current="$store_root/$cur"
+    previous="$store_root/$cur.previous"
+
+    if mv "$dot_src" "$staged" 2>/dev/null; then
+        moved=1
+    else
+        if [ -e "$staged" ] || [ -L "$staged" ]; then
+            log "FAIL:账号$cur 的 ~/.claude 归档移动不完整，保留现场"
+            return 1
+        fi
+        if ! copy_tree "$dot_src" "$staged"; then
+            log "FAIL:账号$cur 的 ~/.claude 归档复制失败，保留现场"
+            return 1
+        fi
+    fi
+    chmod 700 "$staged" 2>/dev/null || true
+
+    if [ -e "$current" ] || [ -L "$current" ]; then
+        if ! mv "$current" "$previous"; then
+            if [ "$moved" -eq 1 ]; then
+                mv "$staged" "$dot_src" || log "WARN:账号$cur 的 ~/.claude 保留在暂存位置"
+            else
+                rm -rf "$staged" 2>/dev/null || true
+            fi
+            log "FAIL:账号$cur 的旧 ~/.claude 快照无法安全转存"
+            return 1
+        fi
+        had_old=1
+    fi
+    if ! mv "$staged" "$current"; then
+        if [ "$had_old" -eq 1 ]; then
+            mv "$previous" "$current" || log "WARN:账号$cur 的旧 ~/.claude 快照保留在恢复位置"
+        fi
+        if [ "$moved" -eq 1 ]; then
+            mv "$staged" "$dot_src" || log "WARN:账号$cur 的 ~/.claude 保留在暂存位置"
+        fi
+        log "FAIL:账号$cur 的 ~/.claude 归档提交失败"
+        return 1
+    fi
+    if [ "$moved" -eq 0 ]; then
+        rm -rf "$dot_src" 2>/dev/null || true
+    fi
+    if [ "$had_old" -eq 1 ]; then
+        rm -rf "$previous" || log "WARN:账号$cur 的旧 ~/.claude 副本需手动清理"
+    fi
+    log "已同步存档账号$cur 的 ~/.claude 目录"
+    return 0
+}
+
+load_dot_claude() {
+    local target="$1" dot_dst="$HOME/.claude" dot_new="$HOME/.claude.new"
+    local store_dir="$BASE/claude-home/$target"
+    if [ -L "$dot_dst" ] || [ -L "$dot_new" ] || [ -L "$BASE/claude-home" ] || [ -L "$store_dir" ]; then
+        echo "FAIL:~/.claude 或归档目录不能是符号链接"
+        log "FAIL:载入账号$target 的 ~/.claude 时检测到符号链接，已拒绝覆盖"
+        return 1
+    fi
+    rm -rf "$dot_new"
+    if [ -d "$store_dir" ]; then
+        if ! copy_tree "$store_dir" "$dot_new"; then
+            log "FAIL:账号$target 的 ~/.claude 存档载入失败"
+            echo "FAIL:账号$target 的 ~/.claude 存档载入失败"
+            return 1
+        fi
+    else
+        if ! mkdir -p "$dot_new"; then
+            log "FAIL:无法初始化账号$target 的 ~/.claude 目录"
+            echo "FAIL:无法初始化账号$target 的 ~/.claude 目录"
+            return 1
+        fi
+    fi
+    chmod 700 "$dot_new" 2>/dev/null || true
+    cleanup_dot_claude_caches "$dot_new"
+    if ! { rm -rf "$dot_dst" && mv "$dot_new" "$dot_dst"; }; then
+        log "FAIL:切换账号$target 的 ~/.claude 目录失败"
+        echo "FAIL:切换账号$target 的 ~/.claude 目录失败"
+        return 1
+    fi
+    return 0
+}
+
 archive_current() {
     local cur="$1"
     local t0 staged current previous moved=0 had_old=0
     t0=$(date +%s)
+    guard_in_place_relogin "$cur" || return 1
+    preflight_dot_claude_archive "$cur" || return 1
+    cleanup_transient_data_caches "$DATA"
     prune_cli_versions "$DATA"
     staged="$BASE/accounts/$cur.new"
     current="$BASE/accounts/$cur"
@@ -5394,6 +6248,14 @@ archive_current() {
     fi
     if [ "$had_old" -eq 1 ]; then
         rm -rf "$previous" || log "WARN:账号$cur 旧快照副本需手动清理"
+    fi
+    if ! archive_dot_claude "$cur"; then
+        log "FAIL:账号$cur ~/.claude 目录归档失败"
+        return 1
+    fi
+    if ! rotate_claude_json archive "$cur"; then
+        log "FAIL:账号$cur ~/.claude.json 身份归档失败"
+        return 1
     fi
     log "已存档账号$cur ($(( $(date +%s) - t0 ))s)"
 }
@@ -5512,13 +6374,13 @@ switch_to() {
             echo "FAIL:首次账号归档失败，已停止切换"; return 1
         }
         just_archived=1
-        cur="A"; echo "$cur" > "$BASE/current"
+        cur="A"; write_current_slot "$cur" || { echo "FAIL:无法更新当前槽位状态"; return 1; }
         log "首次运行:当前登录状态已收编为账号A"
         echo "NOTE:已将当前登录收编为账号A"
     fi
 
     if [ "$cur" = "$target" ]; then
-        # 归档是移动语义;首次收编或上次切换中断后,先用存档恢复 DATA
+        # 归档是移动语义;首次收编或上次切换中断后,先用存档恢复 DATA 与 ~/.claude
         if [ ! -d "$DATA" ]; then
             if [ ! -d "$BASE/accounts/$target" ]; then
                 echo "FAIL:账号$target 数据目录缺失，已停止切换"; return 1
@@ -5526,6 +6388,11 @@ switch_to() {
             if ! copy_tree "$BASE/accounts/$target" "$DATA"; then
                 echo "FAIL:账号$target 还原失败，已停止切换"; return 1
             fi
+        fi
+        if [ ! -d "$HOME/.claude" ] && [ -d "$BASE/claude-home/$target" ]; then
+            load_dot_claude "$target" || return 1
+        elif [ -d "$HOME/.claude" ]; then
+            cleanup_dot_claude_caches "$HOME/.claude"
         fi
         prune_cli_versions "$DATA"
         # 上次还原失败留下的 stage,在当前账号上重试合并
@@ -5541,6 +6408,7 @@ switch_to() {
     quit_claude || { echo "FAIL:Claude 未能退出，请手动退出后重试"; return 1; }
     quit_cli || { echo "FAIL:Claude Code 未能退出，请手动退出后重试"; return 1; }
 
+    local outgoing_archive=""
     if [ "$just_archived" = "0" ] && [ "$cur" != "none" ] && [ -d "$DATA" ]; then
         if [ -s "$BASE/keep-in-workspace.txt" ]; then
             stage_keep_paths || { echo "FAIL:跨身份保留暂存失败，已停止切换"; return 1; }
@@ -5550,6 +6418,11 @@ switch_to() {
             echo "FAIL:账号$cur 归档失败，已停止切换"; return 1
         }
     fi
+    if [ "$cur" != "none" ] && [ -d "$BASE/accounts/$cur" ]; then
+        outgoing_archive="$BASE/accounts/$cur"
+    fi
+
+    cleanup_peripheral_caches
 
     rm -rf "$DATA.new"
     t0=$(date +%s)
@@ -5568,13 +6441,27 @@ switch_to() {
         fi
         log "账号$target 无存档，将以全新状态初始化"
     fi
+    cleanup_transient_data_caches "$DATA.new"
+    dedupe_and_prune_device_identity "$outgoing_archive" "$DATA.new"
+
     if ! { rm -rf "$DATA" && mv "$DATA.new" "$DATA"; }; then
         log "FAIL:载入账号$target 失败"
         echo "FAIL:载入账号$target 失败，暂存保留在 $BASE/keep-stage"
         return 1
     fi
     prune_cli_versions "$DATA"
-    echo "$target" > "$BASE/current"
+    if ! load_dot_claude "$target"; then
+        echo "FAIL:账号$target ~/.claude 目录载入失败，已中止切换"
+        return 1
+    fi
+    if ! rotate_claude_json load "$target"; then
+        echo "FAIL:账号$target ~/.claude.json 身份载入失败，已中止切换"
+        return 1
+    fi
+    if [ "$target" != "A" ]; then
+        prepare_cli_config_dir "$target" || return 1
+    fi
+    write_current_slot "$target" || { echo "FAIL:无法更新当前槽位状态"; return 1; }
 
     if [ -d "$BASE/keep-stage" ]; then
         if ! restore_keep_paths; then
