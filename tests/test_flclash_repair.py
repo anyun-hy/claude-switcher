@@ -135,7 +135,7 @@ class FlClashRepairTests(unittest.TestCase):
     def run_full_fix(self, stun="ok", extra_env=None):
         home_dir = self.home.parents[2]
         core = home_dir / ".local/bin/claude-switch.sh"
-        core.parent.mkdir(parents=True)
+        core.parent.mkdir(parents=True, exist_ok=True)
         source = SCRIPT.read_text(encoding="utf-8").replace(
             'PROXY_MODE="clash-verge"', 'PROXY_MODE="flclash"', 1)
         core.write_text(with_process_paths(source, r'''
@@ -144,13 +144,13 @@ if [ -f "$FLCLASH_TEST_STATE" ]; then
 fi
 '''), encoding="utf-8")
         core.chmod(0o700)
-        (home_dir / ".claude-switcher").mkdir()
+        (home_dir / ".claude-switcher").mkdir(exist_ok=True)
         fake_bin = home_dir / "bin"
-        fake_bin.mkdir()
+        fake_bin.mkdir(exist_ok=True)
         state = home_dir / "running"
         scripts = {
             "open": "#!/bin/sh\ntouch \"$FLCLASH_TEST_STATE\"\nexit 0\n",
-            "osascript": "#!/bin/sh\nrm -f \"$FLCLASH_TEST_STATE\"\nexit 0\n",
+            "osascript": "#!/bin/sh\ncase \"$*\" in *quit*) rm -f \"$FLCLASH_TEST_STATE\" ;; esac\nexit 0\n",
             "ifconfig": "#!/bin/sh\necho 'inet 198.18.0.1'\n",
             "dig": "#!/bin/sh\necho '198.18.0.2'\n",
             "networksetup": "#!/bin/sh\necho 'IPv6: Off'\n",
@@ -166,6 +166,8 @@ fi
             path.chmod(0o755)
         env = dict(os.environ, HOME=str(home_dir), PATH=str(fake_bin) + os.pathsep + os.defpath,
                    FLCLASH_TEST_STATE=str(state), FLCLASH_TEST_STUN=stun)
+        env.pop("BASH_ENV", None)
+        env.pop("ENV", None)
         env.update(extra_env or {})
         return subprocess.run(["/bin/bash", str(core), "fix"], env=env, text=True,
                               capture_output=True, timeout=30)
@@ -185,8 +187,72 @@ fi
     def test_full_fix_honors_reject_policy_for_flclash(self):
         result = self.run_full_fix(stun="none", extra_env={"WEBRTC_POLICY": "reject"})
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(len(self.rule_rows()), 16)
+        rows = self.rule_rows()
+        self.assertEqual(len(rows), 16)
+        for port in (3478, 5349, 19302):
+            self.assertIn((123, "DST_PORT", str(port), "REJECT"), rows)
+        home_dir = self.home.parents[2]
+        self.assertEqual((home_dir / ".claude-switcher/webrtc-policy").read_text(encoding="utf-8").strip(), "reject")
         self.assertIn("FlClash 域名与 STUN 规则已生效", result.stdout)
+
+        # Switching back to proxy replaces REJECT port rules cleanly without leaving duplicates
+        result_proxy = self.run_full_fix(stun="ok", extra_env={"WEBRTC_POLICY": "proxy"})
+        self.assertEqual(result_proxy.returncode, 0, result_proxy.stdout + result_proxy.stderr)
+        rows_proxy = self.rule_rows()
+        self.assertEqual(len(rows_proxy), 16)
+        for port in (3478, 5349, 19302):
+            self.assertIn((123, "DST_PORT", str(port), "IpEqual"), rows_proxy)
+        self.assertEqual((home_dir / ".claude-switcher/webrtc-policy").read_text(encoding="utf-8").strip(), "proxy")
+
+    def test_precheck_failure_keeps_running_flclash_alive_and_still_fixes_locale(self):
+        # Simulate unsupported schema version 22 while FlClash is ALREADY running and locale is wrong
+        with sqlite3.connect(self.db_path) as db:
+            db.execute("PRAGMA user_version = 22")
+        home_dir = self.home.parents[2]
+        state = home_dir / "running"
+        state.parent.mkdir(parents=True, exist_ok=True)
+        state.write_text("alive\n", encoding="utf-8")
+
+        result = self.run_full_fix()
+        # Overall fix reports non-zero so user knows rules weren't auto-injected,
+        # BUT running FlClash was never killed (state file never removed by osascript quit)!
+        self.assertEqual(result.returncode, 1)
+        self.assertTrue(state.exists(), "Precheck failure must not kill an already running FlClash process")
+        self.assertIn("保持当前连接不断网", result.stdout)
+
+    def test_global_mode_skips_db_rewrite_and_treats_udp_none_as_warn(self):
+        (self.home / "config.yaml").write_text(
+            "mode: global\n"
+            "dns:\n  enhanced-mode: fake-ip\n"
+            "proxy-groups:\n"
+            "  - name: IpEqual\n    type: select\n",
+            encoding="utf-8",
+        )
+        # Even if database schema is 22 and node drops UDP (RESULT:NONE), global mode succeeds cleanly
+        with sqlite3.connect(self.db_path) as db:
+            db.execute("PRAGMA user_version = 22")
+        result = self.run_full_fix(stun="none")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("已处于全局模式", result.stdout)
+        self.assertEqual(self.rule_rows(), [])
+
+        # Verify checkdetail in global mode reports 规则置顶=ok and WebRTC=warn (not fail)
+        home_dir = self.home.parents[2]
+        core = home_dir / ".local/bin/claude-switch.sh"
+        fake_bin = home_dir / "bin"
+        # Ensure bodyguard check passes in isolated checkdetail
+        env = dict(
+            os.environ,
+            HOME=str(home_dir),
+            PATH=str(fake_bin) + os.pathsep + os.defpath,
+            FLCLASH_TEST_STATE=str(home_dir / "running"),
+            FLCLASH_TEST_STUN="none",
+        )
+        env.pop("BASH_ENV", None)
+        env.pop("ENV", None)
+        detail = subprocess.run(["/bin/bash", str(core), "checkdetail"], env=env, text=True, capture_output=True, timeout=20)
+        self.assertIn("规则置顶=ok:全局模式(全部流量走代理)", detail.stdout)
+        self.assertIn("WebRTC=warn:UDP 无响应,全局模式下无法验证", detail.stdout)
 
 
 if __name__ == "__main__":

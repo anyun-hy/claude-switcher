@@ -463,6 +463,9 @@ install_app_bundle() {
         fi
         return 1
     fi
+    "${privileged[@]}" chmod -R u+rwX,go+rX "$target" 2>/dev/null || true
+    "${privileged[@]}" /usr/bin/xattr -dr com.apple.quarantine "$target" 2>/dev/null || true
+    "${privileged[@]}" touch "$target" 2>/dev/null || true
     "${privileged[@]}" rm -rf "$stage" || echo "⚠️ 临时目录未能清理: $stage"
     return 0
 }

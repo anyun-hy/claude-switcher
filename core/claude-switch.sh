@@ -1581,6 +1581,7 @@ if [ "${1:-}" = "flclash-repair" ]; then
     exec "${CLAUDE_SWITCHER_PYTHON:-python3}" - "$@" <<'PY_FLCLASH_REPAIR'
 import datetime
 import json
+import os
 import re
 import secrets
 import shutil
@@ -1665,6 +1666,10 @@ def current_profile(home):
 
 
 def repair(home, configured):
+    policy = (os.environ.get("WEBRTC_POLICY") or "proxy").strip().lower()
+    if policy not in {"proxy", "reject"}:
+        fail("WEBRTC_POLICY 只能是 proxy 或 reject")
+    check_only = os.environ.get("FLCLASH_CHECK_ONLY") == "1"
     if not home.is_dir():
         fail("FlClash 配置目录不存在")
     database = home / "database.sqlite"
@@ -1676,6 +1681,8 @@ def repair(home, configured):
     if not re.search(r"enhanced-mode:\s*[\"\']?fake-ip\b|fake-ip:\s*true\b", config, re.I):
         fail("请先在 FlClash 中启用 fake-IP，再执行修复")
     target = select_group(config, configured)
+    port_target = "REJECT" if policy == "reject" else target
+    stale_port_target = target if policy == "reject" else "REJECT"
     backup = None
     try:
         with sqlite3.connect(database, timeout=5) as db:
@@ -1688,6 +1695,9 @@ def repair(home, configured):
                 fail("FlClash 规则表结构不受支持，已保留原配置")
             if not db.execute("SELECT 1 FROM profiles WHERE id=?", (profile_id,)).fetchone():
                 fail("当前 Profile 不在数据库中，已保留原配置")
+            if check_only:
+                print("OK:precheck")
+                return
             stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
             backup = home / f".claude-switcher-backup-{stamp}-{secrets.token_hex(4)}.sqlite"
             db.execute("VACUUM INTO ?", (str(backup),))
@@ -1695,10 +1705,20 @@ def repair(home, configured):
             db.execute("PRAGMA busy_timeout=5000")
             db.execute("BEGIN IMMEDIATE")
             try:
-                for action, content in [("DOMAIN_SUFFIX", value) for value in DOMAINS] + [("DST_PORT", str(value)) for value in PORTS]:
+                desired_rules = (
+                    [("DOMAIN_SUFFIX", value, target) for value in DOMAINS]
+                    + [("DST_PORT", str(value), port_target) for value in PORTS]
+                )
+                for value in PORTS:
+                    if stale_port_target != port_target:
+                        db.execute(
+                            "DELETE FROM rules WHERE profile_id=? AND rule_action='DST_PORT' AND content=? AND rule_target=?",
+                            (profile_id, str(value), stale_port_target),
+                        )
+                for action, content, rule_target in desired_rules:
                     exists = db.execute(
                         "SELECT 1 FROM rules WHERE profile_id=? AND rule_action=? AND content=? AND rule_target=?",
-                        (profile_id, action, content, target),
+                        (profile_id, action, content, rule_target),
                     ).fetchone()
                     if exists:
                         continue
@@ -1709,7 +1729,7 @@ def repair(home, configured):
                     db.execute(
                         'INSERT INTO rules (id, profile_id, rule_action, content, rule_target, rule_provider, sub_rule, no_resolve, src, "order") '
                         "VALUES (?, ?, ?, ?, ?, NULL, NULL, 0, 0, NULL)",
-                        (rule_id, profile_id, action, content, target),
+                        (rule_id, profile_id, action, content, rule_target),
                     )
                 db.commit()
             except Exception:
@@ -1739,13 +1759,17 @@ def rollback(home, backup_name):
 
 
 def main():
+    if len(sys.argv) == 4 and sys.argv[1] == "check":
+        os.environ["FLCLASH_CHECK_ONLY"] = "1"
+        repair(Path(sys.argv[2]), sys.argv[3])
+        return
     if len(sys.argv) == 4 and sys.argv[1] == "repair":
         repair(Path(sys.argv[2]), sys.argv[3])
         return
     if len(sys.argv) == 4 and sys.argv[1] == "rollback":
         rollback(Path(sys.argv[2]), sys.argv[3])
         return
-    fail("用法: flclash-repair repair <配置目录> <代理组> | rollback <配置目录> <备份>")
+    fail("用法: flclash-repair check|repair <配置目录> <代理组> | rollback <配置目录> <备份>")
 
 
 if __name__ == "__main__":
@@ -2998,6 +3022,147 @@ tag_ctl() {
 tag_mode() { tag_ctl mode; }
 tag_set_global() { "${BASH:-/bin/bash}" "$0" tag-ctl set-global >/dev/null 2>&1; }
 
+# FlClash 只读运行模式探测(global/rule/direct):优先 FlClash 自身控制接口,其次其 config.yaml 与 macOS plist/CFPreferences,绝不读取 Clash Verge 配置
+flclash_mode() {
+    local fc_dir="$HOME/Library/Application Support/com.follow.clash"
+    local fc_plist="$HOME/Library/Preferences/com.follow.clash.plist"
+    "${CLAUDE_SWITCHER_PYTHON:-python3}" - "$fc_dir" "$fc_plist" <<'PY_FLCLASH_MODE' 2>/dev/null
+import http.client
+import ipaddress
+import json
+import plistlib
+import re
+import subprocess
+import sys
+from pathlib import Path
+from urllib.parse import urlsplit
+
+fc_dir = Path(sys.argv[1])
+fc_plist = Path(sys.argv[2])
+cfg_path = fc_dir / "config.yaml"
+text = ""
+if cfg_path.is_file():
+    try:
+        text = cfg_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        text = ""
+
+
+def yaml_scalar(key):
+    m = re.search(r"^[ \t]*" + re.escape(key) + r":[ \t]*(.*)$", text, re.M)
+    if not m:
+        return ""
+    v = re.split(r"\s+#", m.group(1).strip(), maxsplit=1)[0].strip()
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+        v = v[1:-1]
+    return "" if v in {"", "null", "~"} else v
+
+
+def extract_mode_from_obj(obj):
+    if isinstance(obj, str):
+        try:
+            obj = json.loads(obj)
+        except ValueError:
+            return ""
+    if isinstance(obj, dict):
+        patch = obj.get("patchClashConfig")
+        if isinstance(patch, str):
+            try:
+                patch = json.loads(patch)
+            except ValueError:
+                patch = None
+        candidates = []
+        if isinstance(patch, dict):
+            candidates.append(patch.get("mode"))
+        candidates.append(obj.get("mode"))
+        for c in candidates:
+            m = str(c or "").strip().lower()
+            if m in {"global", "rule", "direct"}:
+                return m
+    return ""
+
+
+ctrl = yaml_scalar("external-controller")
+secret = yaml_scalar("secret")
+if ctrl:
+    raw = ctrl
+    if raw.startswith("0.0.0.0:"):
+        raw = "127.0.0.1:" + raw[8:]
+    elif raw.startswith("[::]:"):
+        raw = "[::1]:" + raw[5:]
+    elif raw.startswith(":"):
+        raw = "127.0.0.1" + raw
+    url = raw if raw.startswith(("http://", "https://")) else ("http://" + raw)
+    try:
+        p = urlsplit(url)
+        host = p.hostname or ""
+        is_local = host == "localhost" or ipaddress.ip_address(host).is_loopback
+        if is_local and p.port and 1 <= p.port <= 65535:
+            cls = http.client.HTTPSConnection if p.scheme == "https" else http.client.HTTPConnection
+            conn = cls(host, p.port, timeout=1.2)
+            try:
+                headers = {"Accept": "application/json"}
+                if secret and "\r" not in secret and "\n" not in secret:
+                    headers["Authorization"] = "Bearer " + secret
+                conn.request("GET", "/configs", headers=headers)
+                resp = conn.getresponse()
+                if resp.status == 200:
+                    data = json.loads(resp.read(262144).decode("utf-8"))
+                    m = str(data.get("mode", "")).strip().lower()
+                    if m in {"global", "rule", "direct"}:
+                        print(m)
+                        raise SystemExit(0)
+            finally:
+                conn.close()
+    except (OSError, ValueError, http.client.HTTPException):
+        pass
+
+# Check user preferences (plist on macOS or shared_preferences.json) BEFORE static config.yaml fallback,
+# because UI mode toggles update patchClashConfig in preferences immediately.
+if fc_plist.is_file():
+    try:
+        pl = plistlib.loads(fc_plist.read_bytes())
+        if isinstance(pl, dict):
+            m = extract_mode_from_obj(pl.get("flutter.config"))
+            if m:
+                print(m)
+                raise SystemExit(0)
+    except Exception:
+        pass
+
+if text:
+    m = re.search(r"^mode:[ \t]*['\"]?(global|rule|direct)\b", text, re.I | re.M)
+    if m:
+        print(m.group(1).lower())
+        raise SystemExit(0)
+
+sp = fc_dir / "shared_preferences.json"
+if sp.is_file():
+    try:
+        vals = json.loads(sp.read_text(encoding="utf-8"))
+        m = extract_mode_from_obj(vals.get("flutter.config"))
+        if m:
+            print(m)
+            raise SystemExit(0)
+    except (OSError, ValueError, TypeError):
+        pass
+else:
+    try:
+        res = subprocess.run(
+            ["defaults", "read", "com.follow.clash", "flutter.config"],
+            capture_output=True, text=True, timeout=2, check=True,
+        )
+        m = extract_mode_from_obj(res.stdout.strip())
+        if m:
+            print(m)
+            raise SystemExit(0)
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+        pass
+
+raise SystemExit(1)
+PY_FLCLASH_MODE
+}
+
 # 置顶规则行为检测:三个生态域名全部解析到 fake-ip 段(198.18.x.x)即视为已置顶;未命中域名记入 ROUTE_MISSED
 route_ok() {
     ROUTE_MISSED=""
@@ -3436,6 +3601,16 @@ check() {
         else
             route_ok || fails="$fails;置顶规则缺失(未命中:${ROUTE_MISSED# })"
         fi
+    elif [ "$PROXY_MODE" = "flclash" ]; then
+        local fc_m
+        fc_m=$(flclash_mode || true)
+        if [ "$fc_m" = "global" ]; then
+            { [ "$tcnt" -eq 1 ] && proxy_alive "$processes" && [ -z "${others:-}" ]; } || fails="$fails;全局模式但隧道未就绪(流量未接管)"
+        elif [ "$fc_m" = "direct" ]; then
+            fails="$fails;置顶规则:FlClash 当前处于直连(direct)模式"
+        else
+            route_ok || fails="$fails;置顶规则缺失(未命中:${ROUTE_MISSED# })"
+        fi
     else
         route_ok || fails="$fails;置顶规则缺失(未命中:${ROUTE_MISSED# })"
     fi
@@ -3489,7 +3664,11 @@ webrtc_status() {
                     for w in $wips; do [ -n "$1" ] && [ "$w" != "$1" ] && leak="$leak $w"; done
                     IFS=$OLDIFS
                     if [ -n "$leak" ]; then
-                        echo "fail:暴露非代理IP:${leak# }"
+                        if [ "$PROXY_MODE" = "flclash" ]; then
+                            echo "fail:暴露非当前出口IP:${leak# }(请在 FlClash 的 GLOBAL 全局组锁定单一固定节点，勿选自动选择/负载均衡，并关闭系统代理只留 TUN)"
+                        else
+                            echo "fail:暴露非代理IP:${leak# }"
+                        fi
                     else
                         echo "ok:仅暴露代理出口IP(全局模式)"
                     fi ;;
@@ -3507,8 +3686,12 @@ webrtc_status() {
                 return
             fi
         fi
-    elif [ "$PROXY_MODE" = "tag" ]; then
-        mode=$(tag_mode 2>/dev/null)
+    elif [ "$PROXY_MODE" = "tag" ] || [ "$PROXY_MODE" = "flclash" ]; then
+        if [ "$PROXY_MODE" = "tag" ]; then
+            mode=$(tag_mode 2>/dev/null)
+        else
+            mode=$(flclash_mode || true)
+        fi
         if [ "$mode" = "global" ]; then
             result=$(webrtc_test)
             probe_rc=$?
@@ -3522,12 +3705,19 @@ webrtc_status() {
                     for w in $wips; do [ -n "$1" ] && [ "$w" != "$1" ] && leak="$leak $w"; done
                     IFS=$OLDIFS
                     if [ -n "$leak" ]; then
-                        echo "fail:暴露非代理IP:${leak# }"
+                        if [ "$PROXY_MODE" = "flclash" ]; then
+                            echo "fail:暴露非当前出口IP:${leak# }(请在 FlClash 的 GLOBAL 全局组锁定单一固定节点，勿选自动选择/负载均衡，并关闭系统代理只留 TUN)"
+                        else
+                            echo "fail:暴露非代理IP:${leak# }"
+                        fi
                     else
                         echo "ok:仅暴露代理出口IP(全局模式)"
                     fi ;;
                 *) echo "fail:STUN 探测结果格式异常" ;;
             esac
+            return
+        elif [ "$PROXY_MODE" = "flclash" ] && [ "$mode" = "direct" ]; then
+            echo "fail:FlClash 当前处于直连(direct)模式，未发送 STUN 探测"
             return
         fi
     fi
@@ -3818,6 +4008,22 @@ checkdetail() {
         else
             echo "规则置顶=fail:未命中(${ROUTE_MISSED# }),请在 $(proxy_name) 中自行加置顶规则"
         fi
+    elif [ "$PROXY_MODE" = "flclash" ]; then
+        local fc_detail_m
+        fc_detail_m=$(flclash_mode || true)
+        if [ "$fc_detail_m" = "global" ]; then
+            if [ "$tcnt" -eq 1 ] && proxy_alive "$processes" && [ -z "${others:-}" ]; then
+                echo '规则置顶=ok:全局模式(全部流量走代理)'
+            else
+                echo '规则置顶=fail:全局模式但隧道未就绪(流量未接管)'
+            fi
+        elif [ "$fc_detail_m" = "direct" ]; then
+            echo '规则置顶=fail:FlClash 当前处于直连(direct)模式'
+        elif route_ok; then
+            echo '规则置顶=ok:行为检测通过'
+        else
+            echo "规则置顶=fail:未命中(${ROUTE_MISSED# }),请在 $(proxy_name) 中自行加置顶规则"
+        fi
     else
         if route_ok; then
             echo '规则置顶=ok:行为检测通过'
@@ -3862,11 +4068,50 @@ flclash_repair() {
     "${BASH:-/bin/bash}" "$0" flclash-repair "$@"
 }
 
+save_webrtc_policy_file() {
+    local pol="${1:-proxy}" tmp
+    case "$pol" in proxy|reject) ;; *) return 1 ;; esac
+    mkdir -p "$BASE" && chmod 700 "$BASE" 2>/dev/null || true
+    [ -L "$BASE/webrtc-policy" ] && return 1
+    tmp=$(mktemp "$BASE/.webrtc-policy.XXXXXXXX") || return 1
+    if ! printf '%s\n' "$pol" > "$tmp" || ! chmod 600 "$tmp" || ! mv -f "$tmp" "$BASE/webrtc-policy"; then
+        rm -f "$tmp" 2>/dev/null || true
+        return 1
+    fi
+    return 0
+}
+
 fix_flclash() {
     local dir="$HOME/Library/Application Support/com.follow.clash"
-    local result backup trace ip wr i
+    local result backup trace ip wr i fc_m precheck flclash_policy was_running=0
     [ -d "$dir" ] || { echo "FIX:FlClash 配置目录不存在，无法自动修复"; return 1; }
+
+    flclash_policy="${WEBRTC_POLICY:-}"
+    if [ -z "$flclash_policy" ] && [ -r "$BASE/webrtc-policy" ] && [ ! -L "$BASE/webrtc-policy" ]; then
+        flclash_policy=$(cat "$BASE/webrtc-policy" 2>/dev/null | tr -d ' \t\r\n')
+    fi
+    [ -z "$flclash_policy" ] && flclash_policy="proxy"
+    case "$flclash_policy" in
+        proxy|reject) ;;
+        *) echo "FIX:WebRTC 策略无效 ✗ WEBRTC_POLICY 只能是 proxy 或 reject"; return 1 ;;
+    esac
+
+    fc_m=$(flclash_mode || true)
+    if [ "$fc_m" = "global" ] && tun_up; then
+        save_webrtc_policy_file "$flclash_policy" || true
+        echo "FIX:FlClash 已处于全局模式(全部流量已走代理)，无需改写规则库 ✓"
+        return 0
+    fi
+
+    # 退出 FlClash 之前先执行只读预检，预检不通过时绝不杀掉运行中的 FlClash 以防用户断网
+    if ! precheck=$(WEBRTC_POLICY="$flclash_policy" flclash_repair check "$dir" "$PROXY_GROUP" 2>&1); then
+        echo "$precheck"
+        echo "FIX:FlClash 未修改配置(保持当前连接不断网；可在 FlClash 切换为全局模式，或手动添加置顶与 STUN 端口规则)"
+        return 1
+    fi
+
     if proxy_alive; then
+        was_running=1
         osascript -e 'tell application "FlClash" to quit' >/dev/null 2>&1
         for i in $(seq 1 15); do
             proxy_alive || break
@@ -3877,13 +4122,30 @@ fix_flclash() {
         echo "FIX:FlClash 未能退出，请手动退出后重试"
         return 1
     fi
-    if ! result=$(flclash_repair repair "$dir" "$PROXY_GROUP" 2>&1); then
+    if ! result=$(WEBRTC_POLICY="$flclash_policy" flclash_repair repair "$dir" "$PROXY_GROUP" 2>&1); then
         echo "$result"
         echo "FIX:FlClash 未修改配置"
+        if [ "$was_running" -eq 1 ]; then
+            open -a "FlClash" >/dev/null 2>&1 || true
+            for i in $(seq 1 15); do
+                if proxy_alive && tun_up; then break; fi
+                sleep 1
+            done
+        fi
         return 1
     fi
     backup=$(printf '%s\n' "$result" | sed -n 's/^BACKUP=//p' | head -1)
-    [ -n "$backup" ] || { echo "FIX:FlClash 未生成有效备份，已中止"; return 1; }
+    if [ -z "$backup" ]; then
+        echo "FIX:FlClash 未生成有效备份，已中止"
+        if [ "$was_running" -eq 1 ]; then
+            open -a "FlClash" >/dev/null 2>&1 || true
+            for i in $(seq 1 15); do
+                if proxy_alive && tun_up; then break; fi
+                sleep 1
+            done
+        fi
+        return 1
+    fi
     open -a "FlClash"
     for i in $(seq 1 30); do
         if proxy_alive && tun_up; then break; fi
@@ -3893,10 +4155,16 @@ fix_flclash() {
     if route_ok; then
         trace=$(curl -s --max-time 8 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null)
         ip=$(echo "$trace" | grep '^ip=' | cut -d= -f2)
-        wr=$(webrtc_status "$ip")
+        wr=$(WEBRTC_POLICY="$flclash_policy" webrtc_status "$ip")
         case "$wr" in
-            ok:*) echo "FIX:FlClash 域名与 STUN 规则已生效 ✓"; return 0 ;;
-            warn:*) echo "FIX:FlClash 规则已写入，但 STUN 状态未确认($wr)"; return 0 ;;
+            ok:*)
+                save_webrtc_policy_file "$flclash_policy" || true
+                echo "FIX:FlClash 域名与 STUN 规则已生效 ✓"
+                return 0 ;;
+            warn:*)
+                save_webrtc_policy_file "$flclash_policy" || true
+                echo "FIX:FlClash 规则已写入，但 STUN 状态未确认($wr)"
+                return 0 ;;
         esac
     fi
     osascript -e 'tell application "FlClash" to quit' >/dev/null 2>&1
@@ -3907,19 +4175,25 @@ fix_flclash() {
     local rollback_result
     if ! rollback_result=$(flclash_repair rollback "$dir" "$backup" 2>&1); then
         echo "$rollback_result"
+        open -a "FlClash" >/dev/null 2>&1 || true
+        for i in $(seq 1 15); do
+            if proxy_alive && tun_up; then break; fi
+            sleep 1
+        done
         echo "FIX:FlClash 回滚失败，请手动恢复备份 $backup"
         return 1
     fi
     open -a "FlClash"
+    for i in $(seq 1 15); do
+        if proxy_alive && tun_up; then break; fi
+        sleep 1
+    done
     echo "FIX:FlClash 验证失败，已回滚；请检查 fake-IP、代理组及节点 UDP 支持"
     return 1
 }
 
 # 一键修复:按项自动修复,每步输出结果
 fix() {
-    if [ "$PROXY_MODE" = "flclash" ]; then
-        fix_flclash || return 1
-    fi
     if [ "$PROXY_MODE" = "clash-verge" ]; then
         local policy_result
         if ! policy_result=$(clash_rules policy 2>&1); then
@@ -3927,6 +4201,11 @@ fix() {
             return 1
         fi
         WEBRTC_POLICY="$policy_result"
+    elif [ "$PROXY_MODE" = "flclash" ] && [ -n "${WEBRTC_POLICY:-}" ]; then
+        case "$WEBRTC_POLICY" in
+            proxy|reject) ;;
+            *) echo "FIX:WebRTC 策略无效 ✗ WEBRTC_POLICY 只能是 proxy 或 reject"; return 1 ;;
+        esac
     fi
     echo "FIX:开始一键修复"
 
@@ -4135,7 +4414,9 @@ ASEOF
             ok:*) echo "FIX:置顶规则 ✓ (${cp_fix_rule#ok:})" ;;
             *) echo "FIX:置顶规则 ✗ ${cp_fix_rule#fail:}" ;;
         esac
-    elif [ "$PROXY_MODE" != "flclash" ] && ! route_ok; then
+    elif [ "$PROXY_MODE" = "flclash" ]; then
+        fix_flclash || fix_failed=1
+    elif ! route_ok; then
         echo "FIX:置顶规则 ✗ 请在 $(proxy_name) 中自行添加 DOMAIN-SUFFIX 置顶规则"
     fi
 
@@ -4155,6 +4436,7 @@ ASEOF
             wr=$(webrtc_status "$wrip")
             case "$wr" in
                 ok:*) echo "FIX:WebRTC ✓ ${wr#ok:}" ;;
+                warn:*) echo "FIX:WebRTC ! ${wr#warn:}" ;;
                 *) echo "FIX:WebRTC ✗ ${wr#fail:}"; fix_failed=1 ;;
             esac
         fi
@@ -4295,7 +4577,12 @@ replace_app_bundle() {
         rm -rf "$stage"
         return 1
     fi
+    chmod -R u+rwX,go+rX "$target" 2>/dev/null || true
     /usr/bin/xattr -dr com.apple.quarantine "$target" 2>/dev/null || true
+    touch "$target" 2>/dev/null || true
+    if [ "$target" = "/Applications/Claude Switcher.app" ]; then
+        /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$target" >/dev/null 2>&1 || true
+    fi
     rm -rf "$stage" 2>/dev/null || true
     return 0
 }

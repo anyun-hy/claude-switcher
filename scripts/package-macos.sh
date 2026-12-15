@@ -91,14 +91,14 @@ if [ "$SKIP_KIT" != "1" ]; then
         ditto "$ROOT/$DIR" "$KIT_ROOT/$DIR"
     done
     mkdir -p "$KIT_ROOT/assets" "$KIT_ROOT/docs" "$KIT_ROOT/scripts"
-    cp "$ROOT/assets/icon-2048.png" "$KIT_ROOT/assets/"
+    cp "$ROOT/assets/icon-2048.png" "$ROOT/assets/AppIcon.icns" "$KIT_ROOT/assets/"
     cp "$ROOT/docs/screenshot.png" "$KIT_ROOT/docs/"
     cp "$ROOT/scripts/build-app.sh" "$KIT_ROOT/scripts/"
     chmod +x "$KIT_ROOT/installer/安装.command" "$KIT_ROOT/installer/卸载.command" "$KIT_ROOT/scripts/build-app.sh"
     for ITEM in \
         README.md README.en.md AGENTS.md SECURITY.md LICENSE \
-        core/claude-switch.sh daemons/claude-bodyguard.sh installer/安装.command \
-        scripts/build-app.sh app/main.swift assets/icon-2048.png docs/screenshot.png; do
+        core/claude-switch.sh core/claude-wrapper.sh daemons/claude-bodyguard.sh installer/安装.command \
+        scripts/build-app.sh app/main.swift assets/icon-2048.png assets/AppIcon.icns docs/screenshot.png; do
         if [ ! -e "$KIT_ROOT/$ITEM" ]; then
             echo "✗ installer kit 缺少 $ITEM" >&2
             exit 1

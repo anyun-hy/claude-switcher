@@ -75,8 +75,18 @@ class MacAppLocationTests(unittest.TestCase):
         self.assertNotIn('rm -rf "$H/Desktop/Claude切换器.app"', install)
 
     def test_installs_to_target_and_replaces_known_app(self):
+        res_dir = self.source / "Contents/Resources"
+        res_dir.mkdir(parents=True, exist_ok=True)
+        icon = res_dir / "AppIcon.icns"
+        icon.write_bytes(b"icns")
+        icon.chmod(0o600)
+        res_dir.chmod(0o700)
+        self.source.chmod(0o700)
         self.assertEqual(self.install().returncode, 0)
         self.assertEqual((self.target / "marker").read_text(), "new")
+        # Installed bundle & icon must be world-readable so macOS iconservicesagent never caches a blank grid icon
+        self.assertEqual(self.target.stat().st_mode & 0o755, 0o755)
+        self.assertEqual((self.target / "Contents/Resources/AppIcon.icns").stat().st_mode & 0o644, 0o644)
         (self.target / "marker").write_text("old")
         self.assertEqual(self.install().returncode, 0)
         self.assertEqual((self.target / "marker").read_text(), "new")
