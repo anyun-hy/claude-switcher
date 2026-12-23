@@ -196,28 +196,30 @@ exit 0
         )
 
     def test_ethernet_only_mac_detects_and_fixes_ipv6_without_wifi(self):
-        self._stub_ethernet_networksetup(v6_mode="Automatic", service_name="USB 10/100/1000 LAN")
-        detail = self.run_core("checkdetail")
-        self.assertEqual(detail.returncode, 0, detail.stdout + detail.stderr)
-        self.assertIn("IPv6=fail:未关闭(USB 10/100/1000 LAN)", detail.stdout)
+        sock_path = self.sockdir / f"mihomo-party-{os.getuid()}-1001.sock"
+        with UnixJsonServer(sock_path, {"mode": "global"}):
+            self._stub_ethernet_networksetup(v6_mode="Automatic", service_name="USB 10/100/1000 LAN")
+            detail = self.run_core("checkdetail")
+            self.assertEqual(detail.returncode, 0, detail.stdout + detail.stderr)
+            self.assertIn("IPv6=fail:未关闭(USB 10/100/1000 LAN)", detail.stdout)
 
-        chk = self.run_core("check")
-        self.assertNotEqual(chk.returncode, 0)
-        self.assertIn("IPv6:未关闭(USB 10/100/1000 LAN)", chk.stdout)
+            chk = self.run_core("check")
+            self.assertNotEqual(chk.returncode, 0)
+            self.assertIn("IPv6:未关闭(USB 10/100/1000 LAN)", chk.stdout)
 
-        fix = self.run_core("fix")
-        self.assertEqual(fix.returncode, 0, fix.stdout + fix.stderr)
-        osa = (self.root / "osa.txt").read_text(encoding="utf-8")
-        self.assertIn("networksetup -setv6off 'USB 10/100/1000 LAN'", osa)
-        self.assertNotIn("Thunderbolt Bridge", osa, "未插线的桥接伪服务不得被误操作")
-        self.assertNotIn("Wi-Fi", osa, "仅以太网机器不应再写死 Wi-Fi")
+            fix = self.run_core("fix")
+            self.assertEqual(fix.returncode, 0, fix.stdout + fix.stderr)
+            osa = (self.root / "osa.txt").read_text(encoding="utf-8")
+            self.assertIn("networksetup -setv6off 'USB 10/100/1000 LAN'", osa)
+            self.assertNotIn("Thunderbolt Bridge", osa, "未插线的桥接伪服务不得被误操作")
+            self.assertNotIn("Wi-Fi", osa, "仅以太网机器不应再写死 Wi-Fi")
 
-        self._stub_ethernet_networksetup(v6_mode="Off", service_name="USB 10/100/1000 LAN")
-        detail_ok = self.run_core("checkdetail")
-        self.assertEqual(detail_ok.returncode, 0, detail_ok.stdout + detail_ok.stderr)
-        self.assertIn("IPv6=ok:已关闭(USB 10/100/1000 LAN)", detail_ok.stdout)
-        chk_ok = self.run_core("check")
-        self.assertEqual(chk_ok.returncode, 0, chk_ok.stdout + chk_ok.stderr)
+            self._stub_ethernet_networksetup(v6_mode="Off", service_name="USB 10/100/1000 LAN")
+            detail_ok = self.run_core("checkdetail")
+            self.assertEqual(detail_ok.returncode, 0, detail_ok.stdout + detail_ok.stderr)
+            self.assertIn("IPv6=ok:已关闭(USB 10/100/1000 LAN)", detail_ok.stdout)
+            chk_ok = self.run_core("check")
+            self.assertEqual(chk_ok.returncode, 0, chk_ok.stdout + chk_ok.stderr)
 
     def test_wifi_mac_ignores_inactive_thunderbolt_bridge_automatic_ipv6(self):
         self._stub_ethernet_networksetup(v6_mode="Off", service_name="Wi-Fi", include_bridge=True)
@@ -270,23 +272,31 @@ fi
         ]
         state = {"secret": "party-secret-123", "mode": "rule", "rules": pinned_rules}
         with UnixJsonServer(sock_path, state):
-            # 1) Rule 模式且 13 个生态域名全部置顶 -> 内核规则直接验证通过
+            # 1) Rule 模式且 13 个生态域名全部置顶 -> 规则置顶通过，但严格全局+TUN门禁拦截
             r_rule = self.run_core("checkdetail")
             self.assertEqual(r_rule.returncode, 0, r_rule.stdout + r_rule.stderr)
             self.assertIn("代理内核=ok:Clash Party 运行中", r_rule.stdout)
             self.assertIn("规则置顶=ok:内核规则已验证(13 个生态域名已置顶)", r_rule.stdout)
+            self.assertIn("全局规则TUN=fail:当前为 rule 模式，要求 global 全局模式", r_rule.stdout)
+            chk_rule = self.run_core("check")
+            self.assertNotEqual(chk_rule.returncode, 0)
+            self.assertIn("全局规则TUN:当前为 rule 模式，要求 global 全局模式", chk_rule.stdout)
 
             # 2) Global 模式且有效节点 -> 全局通过
             state["mode"] = "global"
             r_global = self.run_core("checkdetail")
             self.assertEqual(r_global.returncode, 0, r_global.stdout + r_global.stderr)
+            self.assertIn("全局规则TUN=ok:全局模式+TUN已接管", r_global.stdout)
             self.assertIn("规则置顶=ok:全局模式(全部流量走代理)", r_global.stdout)
             self.assertIn("WebRTC=ok:仅暴露代理出口IP(全局模式)", r_global.stdout)
+            chk_global = self.run_core("check")
+            self.assertEqual(chk_global.returncode, 0, chk_global.stdout + chk_global.stderr)
 
             # 3) Direct 模式 -> 必须硬性拦截，且不向已知直连路径发 STUN 探测
             state["mode"] = "direct"
             r_direct = self.run_core("checkdetail")
             self.assertEqual(r_direct.returncode, 0)
+            self.assertIn("全局规则TUN=fail:当前为 direct 模式，要求 global 全局模式", r_direct.stdout)
             self.assertIn("规则置顶=fail:Clash Party 当前处于直连(direct)模式", r_direct.stdout)
             self.assertIn("WebRTC=fail:Clash Party 当前处于直连(direct)模式，未发送 STUN 探测", r_direct.stdout)
             chk_direct = self.run_core("check")
@@ -308,6 +318,7 @@ fi
         # 显式指定了不可达端口时必须报 fail 而非静默回退
         fail_override = self.run_core("checkdetail")
         self.assertEqual(fail_override.returncode, 0)
+        self.assertIn("全局规则TUN=fail:指定的 Clash Party 控制接口不可达", fail_override.stdout)
         self.assertIn("规则置顶=fail:指定的 Clash Party 控制接口不可达", fail_override.stdout)
         chk_override = self.run_core("check")
         self.assertNotEqual(chk_override.returncode, 0)
@@ -317,8 +328,9 @@ fi
         self.assertEqual(reset.returncode, 0)
         self.assertEqual(self.run_core("get-clash-party-controller").stdout.strip(), "controller=auto")
 
-        # auto 无控制接口时回退 fake-ip 行为检测
+        # auto 无控制接口时 规则置顶 回退 fake-ip 行为检测，但严格全局+TUN门禁 Fail-Closed
         auto_fallback = self.run_core("checkdetail")
+        self.assertIn("全局规则TUN=fail:无法确认 Clash Party 运行模式", auto_fallback.stdout)
         self.assertIn("规则置顶=ok:行为检测通过(控制接口未验证", auto_fallback.stdout)
 
 

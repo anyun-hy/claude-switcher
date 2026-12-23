@@ -533,10 +533,14 @@ import zipfile
 
 
 OPTIONAL = ("IP一致", "DNS", "WebRTC", "客户端语言", "ASN属性", "生态可达性")
-ALL_CHECKS = ("代理内核", "TUN网卡", "出口IP", "IP一致", "时区", "地区", "IPv6", "DNS",
+ALL_CHECKS = ("代理内核", "TUN网卡", "全局规则TUN", "出口IP", "IP一致", "时区", "地区", "IPv6", "DNS",
               "WebRTC", "保镖", "规则置顶", "客户端语言", "ASN属性", "生态可达性")
 DEFAULTS = {"disabled": [], "allowOptionalFailures": False, "logging": True}
 LOG_LIMIT = 512 * 1024
+IP_WARNING_WINDOW = 48 * 60 * 60
+IP_HISTORY_RETENTION_DAYS = 7
+IP_HISTORY_WINDOW = IP_HISTORY_RETENTION_DAYS * 24 * 60 * 60
+IP_HISTORY_MAX_EVENTS = 30
 # Preserve the existing macOS carrier recognition independently of an ASN's PeeringDB label.
 KNOWN_CARRIERS = (
     "Comcast", "AT&T", "Verizon", "Spectrum", "Charter", "Cox", "T-Mobile", "Cable", "esidential",
@@ -1121,6 +1125,64 @@ def ip_comparison_event(previous_ip, before, current_ip, after, changed_at, show
     return event
 
 
+def compact_ip_runs(samples):
+    """Keep at most the entry sample and latest sample per contiguous same-IP run.
+
+    Preserves transition timestamps for history while keeping iphistory.log compact
+    over the 7-day retention window and preserving the newest timestamp for clock checks.
+    """
+    if not samples:
+        return []
+    runs = []
+    for addr, timestamp, profile in samples:
+        if runs and runs[-1][0] == addr:
+            runs[-1][2] = timestamp
+            runs[-1][3] = merged_ip_profile(runs[-1][3], profile)
+        else:
+            runs.append([addr, timestamp, timestamp, profile])
+    compacted = []
+    for addr, first_ts, last_ts, merged in runs:
+        compacted.append((addr, first_ts, merged))
+        if last_ts != first_ts:
+            compacted.append((addr, last_ts, merged))
+    return compacted
+
+
+def ip_history_payload(now, limit=IP_HISTORY_MAX_EVENTS, days=IP_HISTORY_RETENTION_DAYS):
+    base, _ = paths()
+    history = base / "iphistory.log"
+    if base.is_symlink() or history.is_symlink():
+        fail()
+    samples = read_ip_samples(history)
+    runs = []
+    for addr, timestamp, profile in samples:
+        if runs and runs[-1][0] == addr:
+            runs[-1][2] = timestamp
+            runs[-1][3] = merged_ip_profile(runs[-1][3], profile)
+        else:
+            runs.append([addr, timestamp, timestamp, profile])
+    cutoff = now - days * 24 * 60 * 60
+    events = []
+    for prev_run, curr_run in zip(runs, runs[1:]):
+        if prev_run[0] == curr_run[0] or curr_run[1] < cutoff:
+            continue
+        changed_at = datetime.datetime.fromtimestamp(curr_run[1]).strftime("%m-%d %H:%M:%S")
+        event = ip_comparison_event(
+            prev_run[0], prev_run[3],
+            curr_run[0], curr_run[3],
+            changed_at, True, max(0, now - curr_run[1]),
+        )
+        event["timestamp"] = curr_run[1]
+        events.append(event)
+    events.reverse()
+    return {
+        "schema": 1,
+        "retentionDays": days,
+        "totalChanges": len(events),
+        "events": events[:limit],
+    }
+
+
 def observe_ip(now, mode):
     # stdin carries the embedded Python; the private sample arrives on fd 3.
     with os.fdopen(3, encoding="utf-8", errors="replace") as sample:
@@ -1145,7 +1207,8 @@ def observe_ip(now, mode):
     if base.is_symlink() or history.is_symlink():
         fail()
     base.mkdir(parents=True, exist_ok=True, mode=0o700)
-    cutoff = now - 48 * 60 * 60
+    warning_cutoff = now - IP_WARNING_WINDOW
+    retention_cutoff = now - IP_HISTORY_WINDOW
     # Keep lastip as a compatible baseline and use its existing inode to
     # serialize observations from the interface and the launch audit.
     fd = os.open(baseline, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
@@ -1172,9 +1235,9 @@ def observe_ip(now, mode):
         for (old, _, old_profile), (addr, timestamp, _) in zip(samples, samples[1:]):
             if addr != old:
                 last_change = (old, timestamp, old_profile)
-        first_recent = next(i for i, (_, timestamp, _) in enumerate(samples) if timestamp > cutoff)
+        first_recent = next(i for i, (_, timestamp, _) in enumerate(samples) if timestamp > retention_cutoff)
         # The predecessor is needed to recognize a change just inside the window.
-        keep = samples[max(0, first_recent - 1):]
+        keep = compact_ip_runs(samples[max(0, first_recent - 1):])
         fd, temporary = tempfile.mkstemp(prefix=".iphistory-", dir=base)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -1190,7 +1253,7 @@ def observe_ip(now, mode):
         previous.seek(0)
         previous.write(f"{current}\n")
         previous.truncate()
-    if last_change is not None and last_change[1] > cutoff:
+    if last_change is not None and last_change[1] > warning_cutoff:
         previous_ip, timestamp, old_profile = last_change
         changed_at = datetime.datetime.fromtimestamp(timestamp).strftime("%m-%d %H:%M:%S")
         warning = f"warn:48小时内出口IP有变化（最近：{changed_at}）"
@@ -1347,6 +1410,14 @@ def main(args):
             and args[2] in ("summary", "detail", "detail-basic")):
         try:
             observe_ip(int(args[1]), args[2])
+        except (OSError, ValueError, OverflowError):
+            fail()
+    elif action == "ip-history" and len(args) in (1, 2):
+        if len(args) == 2 and not re.fullmatch(r"[0-9]{1,12}", args[1]):
+            fail()
+        now = int(args[1]) if len(args) == 2 else int(datetime.datetime.now().timestamp())
+        try:
+            print(json.dumps(ip_history_payload(now), ensure_ascii=False, separators=(",", ":")))
         except (OSError, ValueError, OverflowError):
             fail()
     elif action == "parse-egress-profile" and len(args) in (1, 2):
@@ -2670,7 +2741,7 @@ case "${1:-}" in
         ;;
 esac
 case "${1:-}" in
-    detect-client|guard-exit-ip|quit-desktop-helpers|get-tool-config|set-keep-paths|network-rebuild|get-clash-party-controller|set-clash-party-controller) ;;  # 不初始化账号目录。
+    detect-client|guard-exit-ip|quit-desktop-helpers|get-tool-config|set-keep-paths|network-rebuild|get-clash-party-controller|set-clash-party-controller|get-ip-history) ;;  # 不初始化账号目录。
     *) mkdir -p "$BASE/accounts" ;;
 esac
 
@@ -3323,7 +3394,7 @@ egress_profile_fetch() {
     local processes
     processes=$(proxy_processes) && proxy_alive "$processes" && tun_up &&
         [ -z "$(detect_other_clients "$processes")" ] || return 1
-    curl -q -fs -A 'claude-switcher/1.0' --max-time 2 --max-filesize 16384 "$@" 2>/dev/null
+    curl -q -fs -A 'claude-switcher/1.0' --connect-timeout 3 --max-time 5 --max-filesize 16384 "$@" 2>/dev/null
 }
 
 # 多源出口画像与 ASN 查询:ipapi → ipinfo → ip.sb → ipwho.is,首个成功即停;
@@ -3343,9 +3414,13 @@ egress_profile() {
         "ipwho.is|https://ipwho.is/"; do
         src="${spec%%|*}"
         url="${spec#*|}"
-        out=$(curl -q -s -A 'claude-switcher/1.0' --max-time 2 --max-filesize 16384 -w '\n%{http_code}' "$url" 2>/dev/null); rc=$?
+        out=$(curl -q -s -A 'claude-switcher/1.0' --connect-timeout 3 --max-time 5 --max-filesize 16384 -w '\n%{http_code}' "$url" 2>/dev/null); rc=$?
         if [ "$rc" -ne 0 ]; then
-            reasons="${reasons:+$reasons; }${src}:超时/不可达"
+            case "$rc" in
+                28) reasons="${reasons:+$reasons; }${src}:超时/不可达" ;;
+                35|60) reasons="${reasons:+$reasons; }${src}:TLS失败" ;;
+                *) reasons="${reasons:+$reasons; }${src}:连接失败" ;;
+            esac
             continue
         fi
         if [ -z "$out" ]; then
@@ -3498,13 +3573,96 @@ ipv6_status() {
     echo "${_IPV6_SCAN_STATE:-fail:无法判断(未识别到网络服务)}"
 }
 
+# 严格全局模式 + TUN 硬性门禁(方案 A):
+# 必须同时满足单 TUN 在线、配置客户端内核在线且无多代理冲突、运行模式确认为 global，
+# 且在可探测节点的客户端(clash-verge/clash-party)中 GLOBAL 未指向直连/拒绝节点。
+# 参数: $1=tcnt $2=processes $3=others $4=proc_ok
+global_rule_tun_status() {
+    local tcnt="$1" processes="$2" others="$3" proc_ok="${4:-1}" mode="" cv_status="" cp_status=""
+    if [ "$tcnt" -gt 1 ]; then
+        echo "fail:检测到多个TUN网卡冲突(${tcnt}个)"
+        return 0
+    fi
+    if [ "$tcnt" -ne 1 ]; then
+        echo "fail:TUN未在线(流量未接管)"
+        return 0
+    fi
+    if [ "$proc_ok" -ne 1 ]; then
+        echo "fail:无法核验代理进程"
+        return 0
+    fi
+    if ! proxy_alive "$processes"; then
+        echo "fail:$(proxy_name) 未运行(无法确认全局模式)"
+        return 0
+    fi
+    if [ -n "$others" ]; then
+        echo "fail:多代理冲突($(proxy_name) 与 $others)"
+        return 0
+    fi
+    case "$PROXY_MODE" in
+        clash-verge)
+            mode=$(clash_mode || true)
+            if [ "$mode" != "global" ]; then
+                echo "fail:当前为 ${mode:-未知} 模式，要求 global 全局模式"
+                return 0
+            fi
+            cv_status=$(clash_rules status 2>&1) || {
+                echo "fail:${cv_status#FAIL:}"
+                return 0
+            }
+            case "$cv_status" in
+                全局模式*) echo "ok:全局模式+TUN已接管" ;;
+                规则模式*) echo "fail:当前为 rule 模式，要求 global 全局模式" ;;
+                *) echo "fail:无法确认 Clash Verge 全局模式" ;;
+            esac
+            ;;
+        clash-party)
+            cp_status=$(clash_party_ctl rules-status "$CLASH_PARTY_DIR" "$BASE" 2>/dev/null || true)
+            case "$cp_status" in
+                ok:全局模式*) echo "ok:全局模式+TUN已接管" ;;
+                fail:全局模式*) echo "fail:${cp_status#fail:}" ;;
+                fail:*直连*) echo "fail:当前为 direct 模式，要求 global 全局模式" ;;
+                ok:内核规则已验证*|fallback:*) echo "fail:当前为 rule 模式，要求 global 全局模式" ;;
+                override-unreachable:*) echo "fail:指定的 Clash Party 控制接口不可达(${cp_status#override-unreachable:})" ;;
+                unverified:*) echo "fail:无法确认 Clash Party 运行模式(${cp_status#unverified:})" ;;
+                *) echo "fail:无法确认 Clash Party 运行模式，要求 global 全局模式" ;;
+            esac
+            ;;
+        tag)
+            mode=$(tag_mode || true)
+            if [ "$mode" = "global" ]; then
+                echo "ok:全局模式+TUN已接管"
+            elif [ -n "$mode" ]; then
+                echo "fail:当前为 $mode 模式，要求 global 全局模式"
+            else
+                echo "fail:无法确认 TAG 运行模式，要求 global 全局模式"
+            fi
+            ;;
+        flclash)
+            mode=$(flclash_mode || true)
+            if [ "$mode" = "global" ]; then
+                echo "ok:全局模式+TUN已接管"
+            elif [ -n "$mode" ]; then
+                echo "fail:当前为 $mode 模式，要求 global 全局模式"
+            else
+                echo "fail:无法确认 FlClash 运行模式，要求 global 全局模式"
+            fi
+            ;;
+        *)
+            echo "fail:$(proxy_name) 暂不支持核验全局模式，请切换支持核验的客户端"
+            ;;
+    esac
+}
+
 # ---------- 安全检查 ----------
 check() {
     load_check_config || { echo "FAIL:检查配置无效，请恢复默认设置"; return 1; }
     fails=""
 
-    local others tcnt processes ip_state sampled_at
+    local others="" tcnt processes="" proc_ok=1 ip_state sampled_at grt_state
     if ! processes=$(proxy_processes); then
+        proc_ok=0
+        processes=""
         fails="$fails;无法核验代理进程"
     else
         others=$(detect_other_clients "$processes")
@@ -3520,6 +3678,12 @@ check() {
     elif [ "$tcnt" -ne 1 ]; then
         fails="$fails;TUN网卡不在线"
     fi
+    grt_state=$(global_rule_tun_status "$tcnt" "$processes" "${others:-}" "$proc_ok")
+    case "$grt_state" in
+        ok:*) ;;
+        fail:*) fails="$fails;全局规则TUN:${grt_state#fail:}" ;;
+        *) fails="$fails;全局规则TUN:状态无法验证" ;;
+    esac
 
     trace=$(curl -s --max-time 8 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null)
     sampled_at=$(date +%s)
@@ -3888,8 +4052,10 @@ ASEOF
 # 逐项输出检查结果(供UI使用): 名称=ok|fail:细节
 checkdetail() {
     load_check_config || { echo "检查配置无效，请恢复默认设置"; return 1; }
-    local others tcnt processes ip_state ip_status sampled_at profile_report profile="" asn_state="warn:未获取" ip_mode="detail-basic"
+    local others="" tcnt processes="" proc_ok=1 ip_state ip_status sampled_at profile_report profile="" asn_state="warn:未获取" ip_mode="detail-basic"
     if ! processes=$(proxy_processes); then
+        proc_ok=0
+        processes=""
         echo '代理内核=fail:无法核验代理进程'
     else
         others=$(detect_other_clients "$processes")
@@ -3916,6 +4082,7 @@ checkdetail() {
     else
         echo 'TUN网卡=fail:不在线'
     fi
+    echo "全局规则TUN=$(global_rule_tun_status "$tcnt" "$processes" "${others:-}" "$proc_ok")"
     trace=$(curl -s --max-time 8 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null)
     sampled_at=$(date +%s)
     ip=$(echo "$trace" | grep '^ip=' | cut -d= -f2)
@@ -6915,6 +7082,7 @@ case "$operation" in
     get-check-config) "$0" _support config-get ;;
     set-check-config) "$0" _support config-set "${2:-}" ;;
     get-tool-config) "$0" _support tools-get "$COUNTRY_TARGET" "$TZ_TARGET" "$LOCALE_TARGET" "$PROXY_MODE" ;;
+    get-ip-history) "$0" _support ip-history ;;
     set-keep-paths) "$0" _support keep-set "${2:-}" ;;
     write-merge-rules) write_merge_rules ;;  # 隐藏入口:供安装器调用,保证两处合并逻辑一致
     fingerprint) fingerprint ;;
@@ -6927,7 +7095,7 @@ if [ "$operation" != "checkdetail" ]; then
     rc=$dispatch_rc
 fi
 case "$operation" in
-    get-check-config|set-check-config|get-tool-config|set-keep-paths|export-diagnostics|detect-client|guard-exit-ip|quit-desktop-helpers|network-rebuild|get-clash-party-controller|set-clash-party-controller) ;;
+    get-check-config|set-check-config|get-tool-config|get-ip-history|set-keep-paths|export-diagnostics|detect-client|guard-exit-ip|quit-desktop-helpers|network-rebuild|get-clash-party-controller|set-clash-party-controller) ;;
     *) log_result "$started_at" "$operation" "$rc" "$summary" ;;
 esac
 exit "$rc"

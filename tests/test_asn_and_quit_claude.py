@@ -127,6 +127,25 @@ esac''')
         self.assertNotIn("203.0.113.10", log)
         self.assertNotIn("HTTP 429", log)
 
+    def test_asn_distinguishes_tls_and_connect_errors_and_uses_extended_timeout(self):
+        self.prepare_base_stubs('''case "$*" in
+  *cdn-cgi/trace*) printf 'ip=203.0.113.10\\nloc=US\\n' ;;
+  *ipapi.co*) exit 28 ;;
+  *ipinfo.io*) exit 7 ;;
+  *api.ip.sb*) exit 52 ;;
+  *ipwho.is*) exit 35 ;;
+  *claude.ai*|*api.anthropic.com*) printf '200' ;;
+esac''')
+        res = self.run_core("checkdetail")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        line = next(l for l in res.stdout.splitlines() if l.startswith("ASN属性="))
+        self.assertIn("ipapi:超时/不可达", line)
+        self.assertIn("ipinfo:连接失败", line)
+        self.assertIn("ip.sb:连接失败", line)
+        self.assertIn("ipwho.is:TLS失败", line)
+        calls = self.calls.read_text(encoding="utf-8")
+        self.assertIn("--connect-timeout 3 --max-time 5", calls)
+
     def test_asn_skips_external_probes_when_proxy_path_down(self):
         self.prepare_base_stubs('''case "$*" in
   *cdn-cgi/trace*) printf '' ;;
@@ -143,11 +162,18 @@ esac''')
     def test_quit_claude_gracefully_closes_desktop_and_cli(self):
         desktop_flag = Path(self.tmp.name) / "desktop_alive"
         desktop_flag.write_text("1", encoding="utf-8")
+        self.process_paths.write_text(
+            "321\t/usr/local/bin/sing-box\n456\t/Applications/Claude.app/Contents/MacOS/Claude\n",
+            encoding="utf-8",
+        )
         proc = subprocess.Popen(["/bin/sleep", "30"])
         self.addCleanup(lambda: (proc.kill(), proc.wait()) if proc.poll() is None else None)
         uid = str(os.getuid())
         self.stub("pgrep", f'if [ -f "{desktop_flag}" ]; then exit 0; else exit 1; fi')
-        self.stub("osascript", f'rm -f "{desktop_flag}"; exit 0')
+        self.stub(
+            "osascript",
+            f'rm -f "{desktop_flag}"; printf "321\\t/usr/local/bin/sing-box\\n" > "{self.process_paths}"; exit 0',
+        )
         # 真实 kill -TERM 后被子进程退出,Python 回收前处于僵尸态,因此用 ps 核对进程状态不为 Z。
         self.stub(
             "ps",

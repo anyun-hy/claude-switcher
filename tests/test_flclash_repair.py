@@ -251,6 +251,7 @@ fi
         env.pop("BASH_ENV", None)
         env.pop("ENV", None)
         detail = subprocess.run(["/bin/bash", str(core), "checkdetail"], env=env, text=True, capture_output=True, timeout=20)
+        self.assertIn("全局规则TUN=ok:全局模式+TUN已接管", detail.stdout)
         self.assertIn("规则置顶=ok:全局模式(全部流量走代理)", detail.stdout)
         self.assertIn("WebRTC=warn:UDP 无响应,全局模式下无法验证", detail.stdout)
 

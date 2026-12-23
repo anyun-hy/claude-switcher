@@ -2,7 +2,7 @@ import Foundation
 import AppKit
 import SwiftUI
 
-private let auditKeys = ["代理内核", "TUN网卡", "出口IP", "IP一致", "时区", "地区", "IPv6", "DNS", "WebRTC", "保镖", "规则置顶", "客户端语言", "ASN属性", "生态可达性"]
+private let auditKeys = ["代理内核", "TUN网卡", "全局规则TUN", "出口IP", "IP一致", "时区", "地区", "IPv6", "DNS", "WebRTC", "保镖", "规则置顶", "客户端语言", "ASN属性", "生态可达性"]
 
 private struct TestFailure: Error, CustomStringConvertible {
     let description: String
@@ -152,6 +152,7 @@ private final class Fixture {
           fix) delay fix; echo 'FIX:演示修复完成'; result fix ;;
           fingerprint) delay fingerprint; echo 'GPU=ok:演示设备' ;;
           get-tool-config) cat "$root/tool-config"; result tool-config ;;
+          get-ip-history) if [ -f "$root/ip-history" ]; then cat "$root/ip-history"; else echo '{"schema":1,"retentionDays":7,"totalChanges":0,"events":[]}'; fi; result ip-history ;;
           set-keep-paths) printf '%s' "$2" > "$root/saved-keep"; echo 'OK:已保存' ;;
           cli-info|cli-current) echo 'current=A config=fixture'; result tools ;;
           cli) pwd > "$root/cli-pwd"; printf '%s' "$2" > "$root/cli-args" ;;
@@ -260,7 +261,7 @@ struct MenuBarModelTests {
                 try f.write("audit", audit + "#保镖事件=2026-11-07 01:19:15 检测到代理或TUN异常，执行关闭保护\n")
                 let vm = f.vm()
                 vm.start(); try f.idle(vm)
-                try expect(vm.phase == .ready && vm.rows.count == 14, "历史事件不能新增检查或覆盖在线状态")
+                try expect(vm.phase == .ready && vm.rows.count == 15, "历史事件不能新增检查或覆盖在线状态")
                 try expect(vm.rows.first { $0.name == "保镖在线" }?.detail == "巡检在线（2秒前完成）", "当前状态不能混入历史离线事件")
                 try expect(vm.guardLastEvent.contains("2026-11-07 01:19:15"), "历史保护事件应可单独查看")
                 try f.audit(["保镖": "ok:巡检在线（1秒前完成）"])
@@ -295,18 +296,88 @@ struct MenuBarModelTests {
                 try f.idle(vm)
                 try expect(f.calls == ["checkdetail", "get-client", "status"], "启动不应重复检查")
                 try expect(vm.phase == .ready && vm.lastCheckSummary == "通过" && vm.current == "A", "初始状态不一致")
+            case "ip_history_sheet":
+                let vm = f.vm()
+                vm.loadIPHistory()
+                try spin { !vm.ipHistoryLoading }
+                try expect(vm.ipHistory.isEmpty && vm.ipHistoryError.isEmpty, "空历史应正常显示")
+                let historyPayload: [String: Any] = [
+                    "schema": 1,
+                    "retentionDays": 7,
+                    "totalChanges": 2,
+                    "events": [
+                        [
+                            "changedAt": "12-23 18:00:00",
+                            "timestamp": 1766480400,
+                            "summary": "跨网段 · 城市变化",
+                            "distance": "约 210 km",
+                            "advice": ["level": "medium", "title": "跨城约 210 km · 建议关闭静置 2 小时", "detail": "请暂时退出 Claude 等待冷却"],
+                            "fields": [
+                                ["key": "ip", "before": "203.0.113.10", "after": "198.51.100.20", "status": "changed"],
+                                ["key": "prefix", "before": "203.0.113.0/24", "after": "198.51.100.0/24", "status": "changed"],
+                                ["key": "location", "before": "JP / Tokyo / Shibuya", "after": "JP / Osaka / Umeda", "status": "changed"],
+                                ["key": "asn", "before": "AS2516", "after": "AS2516", "status": "same"],
+                                ["key": "org", "before": "KDDI", "after": "KDDI", "status": "same"],
+                                ["key": "type", "before": "NSP", "after": "NSP", "status": "same"],
+                            ],
+                        ],
+                        [
+                            "changedAt": "12-21 09:15:00",
+                            "timestamp": 1766276100,
+                            "summary": "同网段换 IP · 国家相同",
+                            "fields": [
+                                ["key": "ip", "before": "203.0.113.9", "after": "203.0.113.10", "status": "changed"],
+                                ["key": "location", "before": "JP", "after": "JP", "status": "same"],
+                            ],
+                        ],
+                    ],
+                ]
+                let historyData = try JSONSerialization.data(withJSONObject: historyPayload)
+                try f.write("ip-history", String(decoding: historyData, as: UTF8.self))
+                vm.loadIPHistory()
+                try spin { !vm.ipHistoryLoading }
+                try expect(vm.ipHistory.count == 2 && vm.ipHistoryTotal == 2 && vm.ipHistoryRetentionDays == 7,
+                           "应解码全部 IP 变化历史事件")
+                try expect(vm.ipHistory[0].beforeIP == "203.0.113.10" && vm.ipHistory[0].afterIP == "198.51.100.20",
+                           "最新事件 IP 对不正确")
+                vm.showIPHistory = true
+                try expect(vm.hasPresentedSheet, "IP 历史弹窗应参与互斥锁")
+                for dark in [false, true] {
+                    try render(IPHistorySheet(vm: vm), name: "ip-history-\(dark ? "dark" : "light")",
+                               size: NSSize(width: 680, height: 540), dark: dark)
+                }
+                let sidebar = NSHostingView(rootView: IPChangeDetails(
+                    change: vm.ipHistory[0], legacyDetail: nil,
+                    history: vm.ipHistory, historyTotal: vm.ipHistoryTotal,
+                    historyRetentionDays: vm.ipHistoryRetentionDays,
+                    openFullHistory: {}, close: {}
+                ).frame(width: 292))
+                try expect(sidebar.fittingSize.width <= 292, "含历史列表的对比卡片需排进右栏宽度")
+                try f.write("ip-history-exit", "1")
+                vm.loadIPHistory()
+                try spin { !vm.ipHistoryLoading }
+                try expect(!vm.ipHistoryError.isEmpty, "读取失败时应展示错误提示")
             case "audit_success_details":
-                try f.audit(["TUN网卡": "ok:检测通过", "IP一致": "ok:与上次一致",
-                             "时区": "ok:Asia/Tokyo", "地区": "ok:ja_JP"])
+                try f.audit(["TUN网卡": "ok:检测通过", "全局规则TUN": "ok:全局模式+TUN已接管",
+                             "IP一致": "ok:与上次一致", "时区": "ok:Asia/Tokyo", "地区": "ok:ja_JP"])
                 let vm = f.vm()
                 vm.start(); try f.idle(vm)
-                for (name, detail) in [("TUN 网卡", "检测通过"), ("IP 与上次一致", "与上次一致"),
+                for (name, detail) in [("TUN 网卡", "检测通过"), ("全局规则 + TUN", "全局模式+TUN已接管"),
+                                       ("IP 与上次一致", "与上次一致"),
                                        ("时区", "Asia/Tokyo"), ("地区", "ja_JP")] {
                     guard let row = vm.rows.first(where: { $0.name == name }) else {
                         throw TestFailure(description: "缺少检查项：\(name)")
                     }
                     try expect(row.state == .ok && row.detail == detail, "检查项详情不正确：\(name)")
                 }
+                for status in ["warn:临时异常", "skip:用户已禁用"] {
+                    try f.audit(["全局规则TUN": status])
+                    vm.refresh(); try f.idle(vm)
+                    try expect(vm.phase == .failed && vm.rows.first { $0.name == "全局规则 + TUN" }?.state == .fail,
+                               "全局规则 + TUN 不能跳过或降级")
+                }
+                try f.audit(["全局规则TUN": "fail:当前为 rule 模式，要求 global 全局模式"])
+                try f.deniedSwitch(vm)
             case "tools_config":
                 try f.write("tool-config", "{\"keepPaths\":\"settings.json\\n\",\"policy\":\"proxy\",\"country\":\"JP\",\"timezone\":\"Asia/Tokyo\",\"locale\":\"ja_JP\",\"client\":\"tag\"}")
                 let vm = f.vm()
@@ -494,7 +565,7 @@ struct MenuBarModelTests {
                 try f.write("client", "client=tag\n")
                 try f.write("client-probe", "configured=tag\nalive=1\ntun_count=1\nothers=none\nclaude_desktop=0,2\n")
                 try f.write("status", "current=A hasA=1 hasB=1 hasC=0 hasD=0 accounts=A,B accB=900M@2026-11-05\n")
-                let details = ["代理内核": "ok:TAG 运行中", "TUN网卡": "ok:检测通过", "出口IP": "ok:203.0.113.10/JP", "IP一致": "ok:与上次一致", "时区": "ok:Asia/Tokyo", "地区": "ok:ja_JP", "IPv6": "ok:已关闭", "DNS": "ok:走隧道", "WebRTC": "ok:STUN 仅返回代理出口地址", "保镖": "ok:巡检在线（2秒前完成）", "规则置顶": "ok:行为检测通过", "客户端语言": "ok:跟随系统（英文）", "ASN属性": "ok:Example Residential", "生态可达性": "ok:claude.ai:403 api:401"]
+                let details = ["代理内核": "ok:TAG 运行中", "TUN网卡": "ok:检测通过", "全局规则TUN": "ok:全局模式+TUN已接管", "出口IP": "ok:203.0.113.10/JP", "IP一致": "ok:与上次一致", "时区": "ok:Asia/Tokyo", "地区": "ok:ja_JP", "IPv6": "ok:已关闭", "DNS": "ok:走隧道", "WebRTC": "ok:STUN 仅返回代理出口地址", "保镖": "ok:巡检在线（2秒前完成）", "规则置顶": "ok:行为检测通过", "客户端语言": "ok:跟随系统（英文）", "ASN属性": "ok:Example Residential", "生态可达性": "ok:claude.ai:403 api:401"]
                 try f.audit(details)
                 let vm = f.vm()
                 vm.start(); try f.idle(vm)
@@ -537,7 +608,7 @@ struct MenuBarModelTests {
                 try f.write("audit", audit + IPChange.outputPrefix + String(decoding: event, as: UTF8.self) + "\n")
                 vm.refresh(); try f.idle(vm)
                 guard let change = vm.ipChange else { throw TestFailure(description: "未识别出口对比") }
-                try expect(vm.rows.count == 14 && vm.phase == .ready && vm.lastCheckSummary == "有警告",
+                try expect(vm.rows.count == 15 && vm.phase == .ready && vm.lastCheckSummary == "有警告",
                            "对比详情应附属于原有警告检查项")
                 try expect(change.fields.first?.before == "2001:db8:1234:5678:90ab:cdef:1234:5678",
                            "对照表应收到完整的 IPv6 地址")

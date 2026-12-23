@@ -445,6 +445,7 @@ networksetup() { echo 'IPv6: off'; }
 dig() { echo '198.18.0.1'; }
 webrtc_status() { echo 'ok:fixture'; }
 route_ok() { return 0; }
+global_rule_tun_status() { echo 'ok:fixture'; }
 """
         env = self.env
         src = harness + '\n' + guard_fn + '\n' + check_fn + '\ncheck\n'
@@ -486,6 +487,7 @@ webrtc_status() { echo 'ok:fixture'; }
 bodyguard_status() { echo 'ok:运行中'; }
 route_ok() { return 0; }
 route_detail() { echo 'ok:fixture'; }
+global_rule_tun_status() { echo 'fail:fixture'; }
 """
         env = self.env
         # 场景 1: 当前配置的 FlClash 已关闭，但检测到 TAG 运行中，且有 2 个 TUN 网卡

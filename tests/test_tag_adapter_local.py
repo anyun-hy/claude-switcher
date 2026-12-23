@@ -355,6 +355,7 @@ esac''')
         run = subprocess.run(["/bin/bash", str(self.core), "checkdetail"],
                              env=env, text=True, capture_output=True, timeout=10)
         self.assertIn("TUN网卡=fail:不在线", run.stdout)
+        self.assertIn("全局规则TUN=fail:TUN未在线(流量未接管)", run.stdout)
         self.assertIn("出口IP=fail:36.163.179.199/CN(期望JP)", run.stdout)
         # 1. WebRTC must FAIL (never green) and must NOT fire bare-metal STUN probes!
         self.assertRegex(run.stdout, r"(?m)^WebRTC=fail:")

@@ -106,10 +106,18 @@ struct IPChange: Decodable {
     }
 
     let changedAt: String
+    let timestamp: Int?
     let summary: String
     let fields: [Field]
     let distance: String?
     let advice: Advice?
+
+    var historyID: String {
+        "\(timestamp ?? 0)-\(changedAt)-\(fields.first?.before ?? "")-\(fields.first?.after ?? "")"
+    }
+
+    var beforeIP: String { fields.first?.before ?? "—" }
+    var afterIP: String { fields.first?.after ?? "—" }
 
     var hasValidFields: Bool {
         let keys = fields.map(\.key)
@@ -118,6 +126,13 @@ struct IPChange: Decodable {
               let before = address.before, let after = address.after else { return false }
         return !before.isEmpty && !after.isEmpty && before != after
     }
+}
+
+struct IPHistoryResponse: Decodable {
+    let schema: Int
+    let retentionDays: Int
+    let totalChanges: Int
+    let events: [IPChange]
 }
 
 enum Phase { case checking, ready, failed, switching, done, fixing }
@@ -975,6 +990,7 @@ final class VM: ObservableObject {
     @Published var rows: [CheckRow] = [
         CheckRow(name: "代理内核", icon: "cpu"),
         CheckRow(name: "TUN 网卡", icon: "cable.connector"),
+        CheckRow(name: "全局规则 + TUN", icon: "lock.shield"),
         CheckRow(name: "出口 IP", icon: "globe.americas"),
         CheckRow(name: IPChange.rowName, icon: "checkmark.seal"),
         CheckRow(name: "时区", icon: "clock"),
@@ -1004,6 +1020,12 @@ final class VM: ObservableObject {
     @Published private(set) var guardLastEvent = ""
     @Published private(set) var ipChange: IPChange?
     @Published var showIPComparison = false
+    @Published var ipHistory: [IPChange] = []
+    @Published private(set) var ipHistoryTotal = 0
+    @Published private(set) var ipHistoryRetentionDays = 7
+    @Published private(set) var ipHistoryLoading = false
+    @Published var ipHistoryError = ""
+    @Published var showIPHistory = false
     @Published private(set) var isBusy = false
     @Published private(set) var lastCheckSummary = "尚未检查"
     @Published var updateText = ""
@@ -1352,7 +1374,7 @@ final class VM: ObservableObject {
     }
 
     var hasPresentedSheet: Bool {
-        activeNotice != nil || showToolsSheet || showSettingsSheet || showUpdateSheet || showFingerprint || showAIPrompt
+        activeNotice != nil || showToolsSheet || showSettingsSheet || showUpdateSheet || showFingerprint || showIPHistory || showAIPrompt
     }
 
     func prepareOfficialReleaseNotice() {
@@ -1661,7 +1683,7 @@ final class VM: ObservableObject {
             var matched = Set<Int>()
             var duplicated = false
             let keyMap: [String: String] = [
-                "代理内核": "代理内核", "TUN网卡": "TUN 网卡", "出口IP": "出口 IP",
+                "代理内核": "代理内核", "TUN网卡": "TUN 网卡", "全局规则TUN": "全局规则 + TUN", "出口IP": "出口 IP",
                 "IP一致": IPChange.rowName, "时区": "时区", "地区": "地区",
                 "IPv6": "IPv6 关闭", "DNS": "DNS 走隧道", "WebRTC": "WebRTC",
                 "保镖": "保镖在线", "规则置顶": "规则置顶",
@@ -1693,6 +1715,11 @@ final class VM: ObservableObject {
                 if rowName == "保镖在线", self.rows[idx].state == .warn || self.rows[idx].state == .skip {
                     self.rows[idx].state = .fail
                     self.rows[idx].detail = "保镖必须在线，不能跳过或降级为警告"
+                    allOk = false
+                }
+                if rowName == "全局规则 + TUN", self.rows[idx].state == .warn || self.rows[idx].state == .skip {
+                    self.rows[idx].state = .fail
+                    self.rows[idx].detail = "全局规则 + TUN 为硬性检查，不能跳过或降级为警告"
                     allOk = false
                 }
                 if rowName == "保镖在线", self.rows[idx].state == .ok,
@@ -1933,6 +1960,29 @@ final class VM: ObservableObject {
         run(["fingerprint"], timeout: 90) { result in
             self.fingerprint = result.output
             self.isBusy = false
+        }
+    }
+
+    func loadIPHistory() {
+        guard !ipHistoryLoading else { return }
+        guard coreAvailable() else {
+            ipHistoryError = "未安装核心脚本，无法读取 IP 变化历史"
+            return
+        }
+        ipHistoryLoading = true
+        ipHistoryError = ""
+        run(["get-ip-history"], timeout: 15) { result in
+            self.ipHistoryLoading = false
+            guard result.succeeded,
+                  let data = result.output.data(using: .utf8),
+                  let response = try? JSONDecoder().decode(IPHistoryResponse.self, from: data),
+                  response.schema == 1, response.retentionDays > 0, response.totalChanges >= 0 else {
+                self.ipHistoryError = "无法读取 IP 变化历史，请确认核心脚本已更新"
+                return
+            }
+            self.ipHistoryRetentionDays = response.retentionDays
+            self.ipHistory = response.events.filter(\.hasValidFields)
+            self.ipHistoryTotal = max(response.totalChanges, self.ipHistory.count)
         }
     }
 
@@ -2537,7 +2587,14 @@ struct IPChangeSummary: View {
 struct IPChangeDetails: View {
     let change: IPChange?
     let legacyDetail: String?
+    var history: [IPChange] = []
+    var historyTotal: Int = 0
+    var historyRetentionDays: Int = 7
+    var historyLoading: Bool = false
+    var historyError: String = ""
+    var openFullHistory: (() -> Void)? = nil
     let close: () -> Void
+    @State private var expandedHistoryID: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -2609,12 +2666,92 @@ struct IPChangeDetails: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
             }
+            if historyLoading || !historyError.isEmpty || !history.isEmpty || openFullHistory != nil {
+                Divider().overlay(ClaudeTheme.divider)
+                recentHistorySection
+            }
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(ClaudeTheme.card)
         .clipShape(RoundedRectangle(cornerRadius: 14))
         .overlay(RoundedRectangle(cornerRadius: 14).stroke(ClaudeTheme.cardBorder))
+    }
+
+    @ViewBuilder
+    private var recentHistorySection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("近 \(historyRetentionDays) 天变化（\(historyTotal > 0 ? historyTotal : history.count) 次）")
+                    .font(.system(size: 12, weight: .semibold))
+                Spacer()
+                if let openFullHistory {
+                    Button("全部历史") { openFullHistory() }
+                        .font(.caption)
+                        .buttonStyle(.plain)
+                        .foregroundColor(ClaudeTheme.terracottaDeep)
+                }
+            }
+            if historyLoading && history.isEmpty {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.mini)
+                    Text("正在读取本地历史…").font(.caption).foregroundColor(ClaudeTheme.muted)
+                }
+            } else if !historyError.isEmpty {
+                Text(historyError).font(.caption).foregroundColor(ClaudeTheme.warning)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if history.isEmpty {
+                Text("暂无更多本地变化记录").font(.caption).foregroundColor(ClaudeTheme.muted)
+            } else {
+                ForEach(Array(history.prefix(5)), id: \.historyID) { item in
+                    VStack(alignment: .leading, spacing: 4) {
+                        Button {
+                            expandedHistoryID = expandedHistoryID == item.historyID ? nil : item.historyID
+                        } label: {
+                            HStack(spacing: 6) {
+                                Text(item.changedAt)
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .foregroundColor(ClaudeTheme.muted)
+                                Text(item.summary)
+                                    .font(.system(size: 10.5))
+                                    .foregroundColor(ClaudeTheme.ink)
+                                    .lineLimit(1)
+                                Spacer(minLength: 0)
+                                Image(systemName: expandedHistoryID == item.historyID ? "chevron.down" : "chevron.right")
+                                    .font(.system(size: 9))
+                                    .foregroundColor(ClaudeTheme.muted)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        Text("\(item.beforeIP) → \(item.afterIP)")
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundColor(ClaudeTheme.warning)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .textSelection(.enabled)
+                        if expandedHistoryID == item.historyID {
+                            ForEach(item.fields.filter { $0.key != .ip }) { field in
+                                Text("\(field.key.title)：\(field.before ?? "未采集") → \(field.after ?? "未采集")")
+                                    .font(.system(size: 10))
+                                    .foregroundColor(field.status == .changed ? ClaudeTheme.warning : ClaudeTheme.muted)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .textSelection(.enabled)
+                            }
+                            if let distance = item.distance, !distance.isEmpty {
+                                Text("距离：\(distance)")
+                                    .font(.system(size: 10))
+                                    .foregroundColor(ClaudeTheme.muted)
+                            }
+                        }
+                    }
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(ClaudeTheme.bgTop)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
+            }
+        }
     }
 
     private func value(_ value: String?, field: IPChange.Field, current: Bool, timeLabel: String? = nil) -> some View {
@@ -2664,9 +2801,22 @@ struct ContentView: View {
                         VStack(spacing: 16) {
                             clientCard
                             if vm.showIPComparison, vm.ipChange != nil || legacyIPComparison != nil {
-                                IPChangeDetails(change: vm.ipChange, legacyDetail: legacyIPComparison) {
+                                IPChangeDetails(
+                                    change: vm.ipChange,
+                                    legacyDetail: legacyIPComparison,
+                                    history: vm.ipHistory,
+                                    historyTotal: vm.ipHistoryTotal,
+                                    historyRetentionDays: vm.ipHistoryRetentionDays,
+                                    historyLoading: vm.ipHistoryLoading,
+                                    historyError: vm.ipHistoryError,
+                                    openFullHistory: {
+                                        vm.showIPHistory = true
+                                        vm.loadIPHistory()
+                                    }
+                                ) {
                                     vm.showIPComparison = false
                                 }
+                                .onAppear { vm.loadIPHistory() }
                             }
                             if vm.coreMissing { setupCard }
                             else {
@@ -2699,6 +2849,7 @@ struct ContentView: View {
             }
         }
         .sheet(isPresented: $vm.showFingerprint) { FingerprintView(text: vm.fingerprint) }
+        .sheet(isPresented: $vm.showIPHistory) { IPHistorySheet(vm: vm) }
         .sheet(isPresented: $vm.showUpdateSheet) { UpdateSheet(vm: vm) }
         .frame(minWidth: 860, idealWidth: 1060, maxWidth: .infinity,
                minHeight: 620, idealHeight: height, maxHeight: .infinity)
@@ -2792,6 +2943,10 @@ struct ContentView: View {
                 Text("环境检查").font(.system(size: 15, weight: .semibold))
                 Spacer()
                 Text("\(vm.rows.count) 项").font(.caption).foregroundColor(ClaudeTheme.muted)
+                Button { vm.showIPHistory = true; vm.loadIPHistory() } label: {
+                    Label("IP 历史", systemImage: "clock.arrow.circlepath")
+                }.disabled(vm.hasPresentedSheet || vm.coreMissing)
+                 .help("查看最近 \(vm.ipHistoryRetentionDays) 天的出口 IP 变化记录（仅本地只读）")
                 Button { vm.showFingerprint = true; vm.inspectFingerprint() } label: {
                     Label("设备指纹", systemImage: "waveform.path.ecg")
                 }.disabled(vm.isBusy || vm.hasPresentedSheet)
@@ -3679,6 +3834,153 @@ struct CheckSettingsView: View {
     }
 }
 
+// MARK: - 出口 IP 变化历史
+
+struct IPHistorySheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject var vm: VM
+    @State private var expandedID: String?
+
+    var body: some View {
+        ZStack {
+            ClaudeBackground()
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(alignment: .top) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("出口 IP 变化历史")
+                            .font(.system(size: 24, weight: .bold, design: .serif))
+                            .foregroundColor(ClaudeTheme.ink)
+                        Text("仅本地只读读取最近 \(vm.ipHistoryRetentionDays) 天记录（共 \(vm.ipHistoryTotal) 次，最多展示 30 条）· 不会写入诊断日志")
+                            .font(.caption)
+                            .foregroundColor(ClaudeTheme.muted)
+                    }
+                    Spacer()
+                    ClaudeIconButton(systemName: "arrow.clockwise", help: "刷新 IP 历史", disabled: vm.ipHistoryLoading) {
+                        vm.loadIPHistory()
+                    }
+                    ClaudeIconButton(systemName: "xmark", help: "关闭 IP 历史") { dismiss() }
+                        .keyboardShortcut(.cancelAction)
+                }
+
+                if vm.ipHistoryLoading && vm.ipHistory.isEmpty {
+                    VStack(spacing: 10) {
+                        ProgressView()
+                        Text("正在读取本地 IP 变化记录…").font(.caption).foregroundColor(ClaudeTheme.muted)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if !vm.ipHistoryError.isEmpty {
+                    VStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle")
+                            .font(.title2).foregroundColor(ClaudeTheme.warning)
+                        Text(vm.ipHistoryError).font(.callout).foregroundColor(ClaudeTheme.muted)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if vm.ipHistory.isEmpty {
+                    VStack(spacing: 8) {
+                        Image(systemName: "checkmark.shield")
+                            .font(.title2).foregroundColor(ClaudeTheme.success)
+                        Text("最近 \(vm.ipHistoryRetentionDays) 天暂无 IP 变化记录")
+                            .font(.callout).foregroundColor(ClaudeTheme.ink)
+                        Text("后续每次环境检查检测到出口 IP 变动时，会自动记录在本地私有日志中（权限 600）。")
+                            .font(.caption).foregroundColor(ClaudeTheme.muted)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ScrollView {
+                        VStack(spacing: 10) {
+                            ForEach(vm.ipHistory, id: \.historyID) { item in
+                                historyCard(item)
+                            }
+                        }
+                        .padding(1)
+                    }
+                }
+            }
+            .padding(24)
+        }
+        .font(.system(size: 13))
+        .foregroundColor(ClaudeTheme.ink)
+        .frame(width: 680, height: 540)
+    }
+
+    private func historyCard(_ item: IPChange) -> some View {
+        let isExpanded = expandedID == item.historyID
+        return VStack(alignment: .leading, spacing: 8) {
+            Button {
+                expandedID = isExpanded ? nil : item.historyID
+            } label: {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 8) {
+                        Text(item.changedAt)
+                            .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                            .foregroundColor(ClaudeTheme.ink)
+                        Text(item.summary)
+                            .font(.system(size: 12))
+                            .foregroundColor(ClaudeTheme.muted)
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                        if let distance = item.distance, !distance.isEmpty {
+                            Text(distance)
+                                .font(.caption2)
+                                .foregroundColor(ClaudeTheme.terracottaDeep)
+                        }
+                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                            .font(.caption2)
+                            .foregroundColor(ClaudeTheme.muted)
+                    }
+                    Text("\(item.beforeIP)  →  \(item.afterIP)")
+                        .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                        .foregroundColor(ClaudeTheme.warning)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if isExpanded {
+                if let advice = item.advice {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Image(systemName: advice.level.symbol).font(.caption2)
+                        Text("\(advice.title)：\(advice.detail)")
+                            .font(.caption)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .foregroundColor(advice.level.color)
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(advice.level.color.opacity(0.08))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
+                Divider().overlay(ClaudeTheme.divider)
+                ForEach(item.fields) { field in
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(field.key.title)
+                            .font(.caption)
+                            .foregroundColor(ClaudeTheme.muted)
+                            .frame(width: 56, alignment: .leading)
+                        Text("\(field.before ?? "未采集") → \(field.after ?? "未采集")")
+                            .font(.system(size: 11.5, design: field.key.monospaced ? .monospaced : .default))
+                            .foregroundColor(field.status == .changed ? ClaudeTheme.warning : ClaudeTheme.ink)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                        Spacer(minLength: 0)
+                        Text(field.status.title)
+                            .font(.caption2)
+                            .foregroundColor(field.status == .changed ? ClaudeTheme.warning : ClaudeTheme.muted)
+                    }
+                }
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(ClaudeTheme.card)
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(ClaudeTheme.cardBorder))
+    }
+}
+
 // MARK: - 设备指纹体检
 
 struct FingerprintView: View {
@@ -3897,7 +4199,7 @@ struct NoticeView: View {
 
     let sections: [(String, String)] = [
         ("Full-Tunnel 全流量接管", "基于 TUN 虚拟网卡的内核级流量劫持，配合 Fake-IP DNS 解析机制，包括 UDP 在内的全部出站流量在网络栈底层被强制路由至加密隧道，应用层无法旁路。"),
-        ("Environment Audit 环境一致性审计", "每次启动前执行 14 项环境指纹审计：Egress IP 归属地与 ASN 属性、时区与 Geo-location 一致性、Locale、IPv6 双栈旁路、DNS Leak、WebRTC/STUN 多节点交叉探测等。硬性安全项失败即 Block-on-Fail；仅显式配置的非关键项可跳过或降级，skip 不表示通过。"),
+        ("Environment Audit 环境一致性审计", "每次启动前执行 15 项环境指纹审计：Egress IP 归属地与 ASN 属性、全局模式与 TUN 接管、时区与 Geo-location 一致性、Locale、IPv6 双栈旁路、DNS Leak、WebRTC/STUN 多节点交叉探测等。硬性安全项失败即 Block-on-Fail；仅显式配置的非关键项可跳过或降级，skip 不表示通过。"),
         ("Kill-Switch 断网急停", "macOS 保镖按 1 秒间隔调度巡检隧道健康度，发现异常后终止受保护进程。实际响应受系统调度与执行耗时影响；进程级急停，非防火墙级保证，边界详见 SECURITY.md。已有安装需同步系统守护调度配置后生效。"),
         ("Pinned Routing 域名置顶路由", "目标服务全家族域名及其生态依赖（Turnstile 人机验证、Telemetry 遥测、Payment 支付、Support 组件）置顶锁定代理路由，优先级高于任何第三方分流规则集，免疫规则库误判。"),
         ("Session Isolation 会话隔离快照", "多账号采用完整快照隔离：各账号持有独立的 Device Fingerprint、OAuth Credential 与本地状态，切换即物理交换数据卷，账号间零交叉污染。"),
@@ -4041,10 +4343,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         if payload.disconnectIncomplete {
             alert.messageText = "\(titlePrefix)，仍有 Claude 残留进程"
-            alert.informativeText = "\(detailLine)\n\n已发送强制终止信号，但仍检测到残留进程。请立即手动彻底退出 Claude，再核对右侧「出口 IP 对比」与 14 项环境检查结果。"
+            alert.informativeText = "\(detailLine)\n\n已发送强制终止信号，但仍检测到残留进程。请立即手动彻底退出 Claude，再核对右侧「出口 IP 对比」与 15 项环境检查结果。"
         } else if payload.disconnected {
             alert.messageText = "\(titlePrefix)，已立即强制断开 Claude"
-            alert.informativeText = "\(detailLine)\n\n为防止同一会话在新旧 IP 或跨区之间跳变触发风控，已立即强制终止 Claude 桌面版、全部后台助手与 CLI。请核对右侧「出口 IP 对比」与 14 项环境检查结果，确认安全后再重新启动。"
+            alert.informativeText = "\(detailLine)\n\n为防止同一会话在新旧 IP 或跨区之间跳变触发风控，已立即强制终止 Claude 桌面版、全部后台助手与 CLI。请核对右侧「出口 IP 对比」与 15 项环境检查结果，确认安全后再重新启动。"
         } else {
             alert.messageText = titlePrefix
             alert.informativeText = "\(detailLine)\n\n已自动重新执行环境检查，请留意当前节点与网络环境变化。"

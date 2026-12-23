@@ -208,19 +208,53 @@ esac''')
         self.assertIn("国家未确认", comparison)
 
     def test_ip_warning_survives_rechecks_and_return_until_exact_expiry(self):
+        import http.server
+        import socketserver
+        import threading
+
         self.prepare_ip_timeline()
+        # Use TAG with a local mock global-mode socket so the strict global+TUN gate runs end-to-end.
+        sock_dir = tempfile.TemporaryDirectory(dir="/tmp", prefix="csw-opt-")
+        self.addCleanup(sock_dir.cleanup)
+        sock_path = Path(sock_dir.name) / "tag.sock"
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(handler):
+                body = b'{"mode":"global"}' if handler.path == "/configs" else b"{}"
+                handler.send_response(200 if handler.path == "/configs" else 404)
+                handler.send_header("Content-Type", "application/json")
+                handler.send_header("Content-Length", str(len(body)))
+                handler.end_headers()
+                if handler.path == "/configs":
+                    handler.wfile.write(body)
+
+            def log_message(handler, fmt, *args):
+                return
+
+        class ThreadedUnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+            daemon_threads = True
+
+        httpd = ThreadedUnixServer(str(sock_path), Handler)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(lambda: (httpd.shutdown(), httpd.server_close()))
+        self.process_paths.write_text(
+            "321\t/Applications/TAG.app/Contents/Resources/bin/mihomo-universal-tag-darwin\n",
+            encoding="utf-8",
+        )
+        self.env["TAG_SOCKET_PATH"] = str(sock_path)
         guard = self.home.parent / "installed-bodyguard.sh"
-        guard.write_text('MODE="sing-box"\nHEALTH_SCHEMA=1\n', encoding="utf-8")
+        guard.write_text('MODE="tag"\nHEALTH_SCHEMA=1\n', encoding="utf-8")
         heartbeat = guard.with_name("claude-bodyguard-health")
-        self.core.write_text(self.core.read_text(encoding="utf-8").replace(
-            "/Library/Application Support/claude-switcher/claude-bodyguard.sh", str(guard)),
-            encoding="utf-8")
+        text = self.core.read_text(encoding="utf-8")
+        text = text.replace('PROXY_MODE="sing-box"', 'PROXY_MODE="tag"', 1)
+        text = text.replace("/Library/Application Support/claude-switcher/claude-bodyguard.sh", str(guard))
+        self.core.write_text(text, encoding="utf-8")
         self.env["TEST_HEARTBEAT"] = str(heartbeat)
         self.stub("stat", '[ "$3" = "$TEST_HEARTBEAT" ] && echo 0:644')
         self.stub("launchctl", r"printf 'state = not running\nruns = 10\nlast exit code = 0\n'")
 
         def audit(command, addr, when):
-            heartbeat.write_text(f"schema=1\ntime={when}\nmode=sing-box\nresult=ok\n", encoding="utf-8")
+            heartbeat.write_text(f"schema=1\ntime={when}\nmode=tag\nresult=ok\n", encoding="utf-8")
             run = self.run_ip_audit(command, addr, when)
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
             return run.stdout.splitlines()
@@ -497,7 +531,7 @@ esac''')
         self.stub("curl", "printf 'ip=203.0.113.10\\nloc=CN\\n'")
         run = subprocess.run(["/bin/bash", str(self.core), "checkdetail"],
                              text=True, capture_output=True, env=self.env, timeout=10)
-        for name in ("代理内核", "TUN网卡", "出口IP", "保镖"):
+        for name in ("代理内核", "TUN网卡", "全局规则TUN", "出口IP", "保镖"):
             self.assertRegex(run.stdout, rf"(?m)^{re.escape(name)}=fail:")
         silent = subprocess.run(["/bin/bash", str(self.core), "check"],
                                 text=True, capture_output=True, env=self.env, timeout=10)
