@@ -344,15 +344,8 @@ struct MenuBarModelTests {
                 try expect(vm.hasPresentedSheet, "IP 历史弹窗应参与互斥锁")
                 for dark in [false, true] {
                     try render(IPHistorySheet(vm: vm), name: "ip-history-\(dark ? "dark" : "light")",
-                               size: NSSize(width: 680, height: 540), dark: dark)
+                               size: NSSize(width: 680, height: 580), dark: dark)
                 }
-                let sidebar = NSHostingView(rootView: IPChangeDetails(
-                    change: vm.ipHistory[0], legacyDetail: nil,
-                    history: vm.ipHistory, historyTotal: vm.ipHistoryTotal,
-                    historyRetentionDays: vm.ipHistoryRetentionDays,
-                    openFullHistory: {}, close: {}
-                ).frame(width: 292))
-                try expect(sidebar.fittingSize.width <= 292, "含历史列表的对比卡片需排进右栏宽度")
                 try f.write("ip-history-exit", "1")
                 vm.loadIPHistory()
                 try spin { !vm.ipHistoryLoading }
@@ -619,13 +612,13 @@ struct MenuBarModelTests {
                 let collapsedHeight = collapsed.fittingSize.height
                 try render(ContentView(vm: vm).frame(width: 860, height: 620),
                            name: "dashboard-warning-compact", size: NSSize(width: 860, height: 620))
-                vm.showIPComparison = true
+                vm.openIPHistory()
                 let showingDetails = NSHostingView(rootView: ContentView(vm: vm).checksCard.frame(width: width))
                 try expect(abs(showingDetails.fittingSize.height - collapsedHeight) < 1,
-                           "打开右侧对比时，左侧检查列表高度不能变化")
-                let panel = NSHostingView(rootView: IPChangeDetails(change: change, legacyDetail: nil, close: {}).frame(width: 292))
-                try expect(panel.fittingSize.width <= 292 && panel.fittingSize.height > 160,
-                           "对比详情需完整排进原有右栏宽度")
+                           "打开 IP 对比与历史弹窗时，左侧检查列表高度不能变化")
+                try expect(vm.showIPHistory && vm.hasPresentedSheet, "打开对比应弹出统一的 IP 变化与历史弹窗")
+                let combinedSheet = NSHostingView(rootView: IPHistorySheet(vm: vm))
+                try expect(combinedSheet.fittingSize.width <= 680, "合并后的弹窗宽度应保持在 680pt")
                 var enrichedComparison = comparison
                 enrichedComparison["distance"] = "约 397 km"
                 enrichedComparison["advice"] = [
@@ -641,14 +634,12 @@ struct MenuBarModelTests {
                 guard let enrichedChange = vm.ipChange else { throw TestFailure(description: "未识别含距离建议的出口对比") }
                 try expect(enrichedChange.distance == "约 397 km" && enrichedChange.advice?.level == .medium,
                            "应解析估算距离与静置建议")
-                let enrichedPanel = NSHostingView(rootView: IPChangeDetails(change: enrichedChange, legacyDetail: nil, close: {}).frame(width: 292))
-                try expect(enrichedPanel.fittingSize.width <= 292, "含静置建议的对比卡片不能超出右栏宽度")
                 for dark in [false, true] {
-                    try render(ContentView(vm: vm).frame(width: 860, height: 900),
-                               name: "dashboard-ip-comparison-\(dark ? "dark" : "light")",
-                               size: NSSize(width: 860, height: 900), dark: dark)
+                    try render(IPHistorySheet(vm: vm),
+                               name: "ip-history-with-comparison-\(dark ? "dark" : "light")",
+                               size: NSSize(width: 680, height: 580), dark: dark)
                 }
-                vm.showIPComparison = false
+                vm.showIPHistory = false
                 warning["DNS"] = "fail:未走隧道，请检查客户端 DNS 配置"
                 try f.audit(warning); vm.refresh(); try f.idle(vm)
                 try expect(vm.ipChange == nil, "下一轮缺少对比时不能残留旧数据")
@@ -1186,7 +1177,7 @@ struct MenuBarModelTests {
                 vm.pollExitIPIfNeeded()
                 try spin { !vm.isPollingExitIP && alerts.count == 1 }
                 try f.idle(vm)
-                try expect(reveals == 1 && vm.showIPComparison, "检测到 IP 变化应立即唤起主窗口并展开对比")
+                try expect(reveals == 1 && vm.showIPHistory, "检测到 IP 变化应立即唤起主窗口并打开合并弹窗")
                 try expect(alerts[0].disconnected && alerts[0].before == "106.178.150.201" && alerts[0].after == "106.178.149.35",
                            "告警应包含完整的新旧 IP 与断连状态")
                 try expect(f.calls.filter { $0 == "checkdetail" }.count == initialChecks + 1, "IP 变化应触发一次完整环境重查")
