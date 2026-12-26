@@ -514,6 +514,631 @@ if __name__ == "__main__":
 PY_NETWORK_REBUILD
 fi
 
+if [ "${1:-}" = "_nic-lock" ]; then
+    shift
+    exec "${CLAUDE_SWITCHER_PYTHON:-python3}" - "$@" <<'PY_NIC_LOCK'
+"""Kernel PF physical-NIC hard lock with an owner-PID lifeline and passwordless unlock.
+
+Only fixed Apple system binaries run with administrator privileges. No persistent
+files or LaunchDaemons are installed; reboot or switcher termination always unlocks.
+"""
+import ctypes
+import errno
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import shlex
+import stat
+import struct
+import subprocess
+import sys
+import time
+
+PFCTL = "/sbin/pfctl"
+IFCONFIG = "/sbin/ifconfig"
+NETSETUP = "/usr/sbin/networksetup"
+CHOWN = "/usr/sbin/chown"
+PYTHON = "/usr/bin/python3"
+ANCHOR = "com.apple/000.claude-switcher"
+DEFAULT_RUN_DIR = Path("/var/run/claude-switcher-nic-lock")
+KINFO_SIZE = 648
+KINFO_EUID_OFFSET = 420
+
+
+class NICLockError(Exception):
+    pass
+
+
+def _kinfo_identity(libc, pid):
+    if pid <= 0:
+        return None
+    mib = (ctypes.c_int * 4)(1, 14, 1, int(pid))
+    size = ctypes.c_size_t(KINFO_SIZE)
+    buf = (ctypes.c_ubyte * KINFO_SIZE)()
+    if libc.sysctl(mib, 4, buf, ctypes.byref(size), None, 0) != 0 or size.value != KINFO_SIZE:
+        return None
+    raw = bytes(buf)
+    sec, usec = struct.unpack_from("<qi", raw, 0)
+    (euid,) = struct.unpack_from("<I", raw, KINFO_EUID_OFFSET)
+    return int(euid), f"{sec}:{usec}"
+
+
+class Runner:
+    def __init__(self):
+        if platform.system() != "Darwin" or os.geteuid() == 0:
+            raise NICLockError("请在 Mac 上以普通用户运行，开启硬锁时由系统请求管理员授权。")
+        self._libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        self._libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
+        self._libproc.proc_listallpids.argtypes = (ctypes.c_void_p, ctypes.c_int)
+        self._libproc.proc_listallpids.restype = ctypes.c_int
+        self._libproc.proc_pidpath.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32)
+        self._libproc.proc_pidpath.restype = ctypes.c_int
+
+    @staticmethod
+    def environment():
+        return {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C", "LANG": "C",
+                "HOME": str(Path.home())}
+
+    def _run_text(self, args):
+        try:
+            res = subprocess.run(args, env=self.environment(), stdin=subprocess.DEVNULL,
+                                 capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        return res.stdout if res.returncode == 0 else ""
+
+    def hardware_ports(self):
+        return self._run_text([NETSETUP, "-listallhardwareports"])
+
+    def ifconfig(self):
+        return self._run_text([IFCONFIG])
+
+    def pid_identity(self, pid):
+        return _kinfo_identity(self._libc, pid)
+
+    def processes(self):
+        count = self._libproc.proc_listallpids(None, 0)
+        if count <= 0:
+            return []
+        pids = (ctypes.c_int * (count + 256))()
+        count = self._libproc.proc_listallpids(pids, ctypes.sizeof(pids))
+        if not 0 < count < len(pids):
+            return []
+        buf = ctypes.create_string_buffer(4096)
+        items = []
+        for pid in pids[:count]:
+            if pid <= 0 or self._libproc.proc_pidpath(pid, buf, len(buf)) <= 0:
+                continue
+            raw_path = buf.value
+            if not raw_path.startswith(b"/"):
+                continue
+            ident = _kinfo_identity(self._libc, pid)
+            if ident is None:
+                continue
+            items.append({
+                "pid": int(pid),
+                "uid": ident[0],
+                "start": ident[1],
+                "path": raw_path.decode("utf-8", "replace"),
+            })
+        return items
+
+    def authorize(self, shell, prompt):
+        literal = shell.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+        safe_prompt = prompt.replace("\\", "\\\\").replace('"', '\\"')
+        script = f'do shell script "{literal}" with prompt "{safe_prompt}" with administrator privileges\n'
+        try:
+            res = subprocess.run(["/usr/bin/osascript"], input=script, env=self.environment(),
+                                 capture_output=True, text=True)
+        except (OSError, subprocess.SubprocessError):
+            return {"ok": False, "output": "", "cancelled": False}
+        return {
+            "ok": res.returncode == 0,
+            "output": res.stdout,
+            "cancelled": res.returncode != 0 and "(-128)" in res.stderr,
+        }
+
+
+def match_proxy_core(path):
+    name = path.rsplit("/", 1)[-1]
+    if path in ("/Applications/TAG.app/Contents/Resources/bin/mihomo-universal-tag-darwin",
+                "/Applications/TAGv2.app/Contents/MacOS/mihomotag-serv"):
+        return "tag"
+    if re.fullmatch(r"verge-mihomo(-[A-Za-z0-9_.-]+)?", name):
+        return "clash-verge"
+    if re.search(r"/(Clash Party|Mihomo Party)\.app/Contents/Resources/sidecar/mihomo([^/]*)?$", path):
+        return "clash-party"
+    if name == "FlClashCore":
+        return "flclash"
+    if name == "BettboxCore":
+        return "bettbox"
+    if name == "sing-box":
+        return "sing-box"
+    if re.fullmatch(r"ClashX( Pro| Meta)?", name):
+        return "clashx"
+    if name == "Surge" or "/Surge.app/Contents/" in path:
+        return "surge"
+    return ""
+
+
+def parse_physical_interfaces(hw_output, ifconfig_output):
+    found = []
+    current_port = ""
+    excluded_port = re.compile(r"(?i)(bridge|Thunderbolt Bridge|VPN|Tailscale|VLAN|Loopback)")
+    for line in hw_output.splitlines():
+        m_port = re.match(r"^Hardware Port:\s*(.+)$", line.strip())
+        if m_port:
+            current_port = m_port.group(1).strip()
+            continue
+        m_dev = re.match(r"^Device:\s*(en[0-9]{1,2})$", line.strip())
+        if m_dev and not excluded_port.search(current_port):
+            dev = m_dev.group(1)
+            if dev not in found:
+                found.append(dev)
+    if not found:
+        for m in re.finditer(r"(?m)^(en[0-9]{1,2}):\s+flags=", ifconfig_output):
+            dev = m.group(1)
+            if dev not in found:
+                found.append(dev)
+    return found
+
+
+def build_pf_rules(interfaces, uid, allow_lan):
+    if not interfaces:
+        raise NICLockError("未识别到物理网卡接口（en*）。")
+    uid_num = int(uid)
+    if uid_num <= 0:
+        raise NICLockError("目标用户 UID 无效，不能对 root 应用拦截规则。")
+    for iface in interfaces:
+        if not re.fullmatch(r"en[0-9]{1,2}", iface):
+            raise NICLockError("物理网卡名称校验未通过。")
+    lines = [
+        "table <lan_v4> const { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 224.0.0.0/4, 255.255.255.255/32 }",
+        "table <lan_v6> const { fe80::/10, fc00::/7, ff00::/8 }",
+    ]
+    for iface in interfaces:
+        if allow_lan:
+            lines.append(f"pass out quick on {iface} inet from any to <lan_v4> keep state")
+            lines.append(f"pass out quick on {iface} inet6 from any to <lan_v6> keep state")
+        lines.extend([
+            f"block drop out quick on {iface} inet proto {{ tcp, udp }} from any to any port {{ 53, 853 }} user != 0",
+            f"block drop out quick on {iface} inet6 proto {{ tcp, udp }} from any to any port {{ 53, 853 }} user != 0",
+            f"block drop out quick on {iface} inet proto {{ tcp, udp }} from any to any user = {uid_num}",
+            f"block drop out quick on {iface} inet6 proto {{ tcp, udp }} from any to any user = {uid_num}",
+            f"block drop out quick on {iface} inet proto icmp from any to any",
+            f"block drop out quick on {iface} inet6 proto ipv6-icmp from any to ! <lan_v6>",
+        ])
+    return "\n".join(lines) + "\n"
+
+
+KEEPER_CODE = r'''
+import ctypes, json, os, signal, struct, subprocess, sys, time
+from pathlib import Path
+
+cfg = json.loads(sys.argv[1])
+run_dir = Path(cfg["runDir"])
+state_file = run_dir / "state.json"
+control_dir = run_dir / "control"
+stop_file = control_dir / "stop"
+pfctl = cfg["pfctl"]
+anchor = cfg["anchor"]
+token = cfg.get("token", "")
+owner_pid = int(cfg.get("ownerPid", 0))
+owner_uid = int(cfg["uid"])
+owner_start = cfg.get("ownerStart", "")
+
+os.setsid()
+running = True
+def _stop(_sig, _frame):
+    global running
+    running = False
+for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+    signal.signal(sig, _stop)
+
+libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+def owner_alive():
+    if owner_pid <= 0:
+        return True
+    try:
+        os.kill(owner_pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    mib = (ctypes.c_int * 4)(1, 14, 1, owner_pid)
+    sz = ctypes.c_size_t(648)
+    buf = (ctypes.c_ubyte * 648)()
+    if libc.sysctl(mib, 4, buf, ctypes.byref(sz), None, 0) != 0 or sz.value != 648:
+        return False
+    raw = bytes(buf)
+    sec, usec = struct.unpack_from("<qi", raw, 0)
+    (euid,) = struct.unpack_from("<I", raw, 420)
+    if euid != owner_uid:
+        return False
+    if owner_start and f"{sec}:{usec}" != owner_start:
+        return False
+    return True
+
+env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C", "LANG": "C"}
+try:
+    payload = {
+        "schema": 1,
+        "locked": True,
+        "uid": owner_uid,
+        "ownerPid": owner_pid,
+        "keeperPid": os.getpid(),
+        "token": token,
+        "interfaces": cfg["interfaces"],
+        "allowLan": bool(cfg["allowLan"]),
+        "anchor": anchor,
+        "startedAt": int(time.time()),
+    }
+    tmp = run_dir / f".state.{os.getpid()}.tmp"
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        json.dump(payload, handle, ensure_ascii=False)
+        handle.write("\n")
+    os.replace(str(tmp), str(state_file))
+    while running:
+        if os.path.lexists(str(stop_file)):
+            break
+        if not owner_alive():
+            break
+        time.sleep(0.15)
+finally:
+    subprocess.run([pfctl, "-a", anchor, "-F", "all"], env=env,
+                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if token:
+        subprocess.run([pfctl, "-X", token], env=env,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for p in (stop_file, state_file):
+        try:
+            os.unlink(str(p))
+        except OSError:
+            pass
+    for d in (control_dir, run_dir):
+        try:
+            os.rmdir(str(d))
+        except OSError:
+            pass
+'''
+
+
+class NICLock:
+    def __init__(self, runner, proxy_mode="auto", run_dir=DEFAULT_RUN_DIR, uid=None, expected_state_uid=0):
+        self.runner = runner
+        self.proxy_mode = (proxy_mode or "auto").strip() or "auto"
+        self.run_dir = Path(run_dir)
+        self.state_file = self.run_dir / "state.json"
+        self.control_dir = self.run_dir / "control"
+        self.stop_file = self.control_dir / "stop"
+        self.uid = os.getuid() if uid is None else int(uid)
+        self.expected_state_uid = int(expected_state_uid)
+
+    @staticmethod
+    def _pid_alive(pid):
+        if pid <= 1:
+            return False
+        try:
+            os.kill(pid, 0)
+            return True
+        except PermissionError:
+            return True
+        except ProcessLookupError:
+            return False
+        except OSError:
+            return False
+
+    def _environment_readiness(self):
+        ifconfig_out = self.runner.ifconfig()
+        hw_out = self.runner.hardware_ports()
+        interfaces = parse_physical_interfaces(hw_out, ifconfig_out)
+        tun_count = len(re.findall(r"inet 198\.18\.", ifconfig_out))
+        tun_ready = tun_count == 1
+        procs = self.runner.processes()
+        root_cores = set()
+        user_cores = set()
+        for proc in procs:
+            mode = match_proxy_core(proc.get("path", ""))
+            if not mode:
+                continue
+            if self.proxy_mode == "auto" or mode == self.proxy_mode:
+                if proc.get("uid") == 0:
+                    root_cores.add(mode)
+                else:
+                    user_cores.add(mode)
+        return {
+            "interfaces": interfaces,
+            "tunReady": tun_ready,
+            "tunCount": tun_count,
+            "proxyRootReady": bool(root_cores),
+            "hasNonRootCore": bool(user_cores) and not bool(root_cores),
+        }
+
+    def _read_active_state(self):
+        if self.run_dir.is_symlink() or self.state_file.is_symlink():
+            raise NICLockError("物理网卡硬锁状态路径存在异常符号链接，请使用强制解锁清理。")
+        if not self.state_file.exists():
+            return None
+        try:
+            st = self.state_file.lstat()
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != self.expected_state_uid:
+                raise NICLockError("物理网卡硬锁状态文件属主异常，已拒绝信任。")
+            data = json.loads(self.state_file.read_text(encoding="utf-8"))
+            keeper_pid = int(data.get("keeperPid", 0))
+            if data.get("schema") != 1 or not data.get("locked") or not self._pid_alive(keeper_pid):
+                return None
+            return data
+        except NICLockError:
+            raise
+        except (OSError, ValueError, TypeError):
+            return None
+
+    def _response(self, success, locked, readiness, message, allow_lan=True, owner_pid=0, keeper_pid=0):
+        return {
+            "schema": 1,
+            "kind": "nic_lock",
+            "success": bool(success),
+            "locked": bool(locked),
+            "allowLan": bool(allow_lan),
+            "interfaces": readiness["interfaces"],
+            "proxyRootReady": readiness["proxyRootReady"],
+            "tunReady": readiness["tunReady"],
+            "ownerPid": int(owner_pid),
+            "keeperPid": int(keeper_pid),
+            "anchor": ANCHOR,
+            "message": message,
+        }
+
+    def status(self):
+        readiness = self._environment_readiness()
+        active = self._read_active_state()
+        if active:
+            ifaces = active.get("interfaces") or readiness["interfaces"]
+            allow_lan = bool(active.get("allowLan", True))
+            lan_note = "已放行局域网" if allow_lan else "已封锁局域网"
+            msg = f"物理网卡硬锁运行中（锁定接口：{', '.join(ifaces)} · {lan_note}）。退出切换器或重启电脑将自动解锁。"
+            res = self._response(True, True, readiness, msg, allow_lan=allow_lan,
+                                 owner_pid=active.get("ownerPid", 0), keeper_pid=active.get("keeperPid", 0))
+            res["interfaces"] = ifaces
+            return res
+        if not readiness["proxyRootReady"]:
+            if self.proxy_mode == "shadowrocket":
+                hint = "物理网卡硬锁已关闭（Shadowrocket 暂不支持 root 内核识别，开启前请切换为 TAG 或 Clash Verge 服务模式）。"
+            elif readiness["hasNonRootCore"]:
+                hint = "物理网卡硬锁已关闭（检测到当前代理内核以普通用户运行，需先开启服务模式才能启用硬锁）。"
+            else:
+                hint = "物理网卡硬锁已关闭（开启前需先启动 root 服务模式的代理内核与 TUN 虚拟网卡）。"
+        elif not readiness["tunReady"]:
+            hint = "物理网卡硬锁已关闭（当前未检测到唯一在线 TUN 虚拟网卡）。"
+        else:
+            hint = "物理网卡硬锁已关闭（当前环境支持开启，默认不启用）。"
+        return self._response(True, False, readiness, hint)
+
+    def _elevated_on_script(self, rules, allow_lan, interfaces, owner_pid, owner_start):
+        keeper_cfg = json.dumps({
+            "runDir": str(self.run_dir),
+            "pfctl": PFCTL,
+            "anchor": ANCHOR,
+            "uid": self.uid,
+            "ownerPid": int(owner_pid),
+            "ownerStart": owner_start,
+            "allowLan": bool(allow_lan),
+            "interfaces": interfaces,
+        }, ensure_ascii=False)
+        q_run = shlex.quote(str(self.run_dir))
+        q_ctrl = shlex.quote(str(self.control_dir))
+        q_stop = shlex.quote(str(self.stop_file))
+        q_state = shlex.quote(str(self.state_file))
+        q_pfctl = shlex.quote(PFCTL)
+        q_ifconfig = shlex.quote(IFCONFIG)
+        q_chown = shlex.quote(CHOWN)
+        q_python = shlex.quote(PYTHON)
+        q_anchor = shlex.quote(ANCHOR)
+        q_rules = shlex.quote(rules)
+        q_code = shlex.quote(KEEPER_CODE)
+        q_cfg = shlex.quote(keeper_cfg)
+        lines = [
+            "PATH=/usr/bin:/bin:/usr/sbin:/sbin; export PATH",
+            "LC_ALL=C; LANG=C; export LC_ALL LANG",
+            "unset BASH_ENV ENV CDPATH",
+            "set -eu",
+            f"tcnt=$({q_ifconfig} | /usr/bin/grep -c 'inet 198\\.18\\.' || true)",
+            '[ "$tcnt" -eq 1 ] || exit 74',
+            f"printf '%s' {q_rules} | {q_pfctl} -nvf - >/dev/null",
+            f"if [ -d {q_ctrl} ]; then : > {q_stop} 2>/dev/null || true; /bin/sleep 0.3; fi",
+            f"{q_pfctl} -a {q_anchor} -F all >/dev/null 2>&1 || true",
+            f"/bin/rm -rf {q_run}",
+            f"/bin/mkdir -p -m 0755 {q_run}",
+            f"/bin/mkdir -p -m 0700 {q_ctrl}",
+            f"{q_chown} {self.uid}:wheel {q_ctrl}",
+            f"printf '%s' {q_rules} | {q_pfctl} -a {q_anchor} -f - >/dev/null 2>&1",
+            f"pf_out=$({q_pfctl} -E 2>&1 || true)",
+            "pf_token=$(printf '%s\\n' \"$pf_out\" | /usr/bin/awk -F':' '/Token[[:space:]]*:/ {gsub(/[^0-9]/, \"\", $2); print $2; exit}')",
+            f"loaded=$({q_pfctl} -a {q_anchor} -sr 2>/dev/null || true)",
+            'if [ -z "$loaded" ]; then',
+            f"  {q_pfctl} -a {q_anchor} -F all >/dev/null 2>&1 || true",
+            '  [ -n "$pf_token" ] && ' + f"{q_pfctl} -X \"$pf_token\" >/dev/null 2>&1 || true",
+            "  exit 75",
+            "fi",
+            f"full_cfg=$({q_python} -I -S -B -c 'import json,sys; d=json.loads(sys.argv[1]); d[\"token\"]=sys.argv[2]; print(json.dumps(d))' {q_cfg} \"$pf_token\")",
+            f"{q_python} -I -S -B -c {q_code} \"$full_cfg\" </dev/null >/dev/null 2>&1 &",
+            "ok=0",
+            "for _ in $(/usr/bin/seq 1 60); do",
+            f"  if [ -f {q_state} ]; then ok=1; break; fi",
+            "  /bin/sleep 0.05",
+            "done",
+            'if [ "$ok" -ne 1 ]; then',
+            f"  {q_pfctl} -a {q_anchor} -F all >/dev/null 2>&1 || true",
+            '  [ -n "$pf_token" ] && ' + f"{q_pfctl} -X \"$pf_token\" >/dev/null 2>&1 || true",
+            f"  /bin/rm -rf {q_run}",
+            "  exit 76",
+            "fi",
+            "printf 'NIC_LOCK_ON_OK\\n'",
+        ]
+        return "\n".join(lines) + "\n"
+
+    def enable(self, allow_lan=True, owner_pid=0):
+        readiness = self._environment_readiness()
+        active = self._read_active_state()
+        owner_pid = int(owner_pid or 0)
+        if active and bool(active.get("allowLan", True)) == bool(allow_lan) and (
+            owner_pid == 0 or int(active.get("ownerPid", 0)) == owner_pid
+        ):
+            return self.status()
+        if not readiness["interfaces"]:
+            return self._response(False, False, readiness, "未识别到物理网卡（en*），已拒绝开启硬锁。", allow_lan=allow_lan)
+        if not readiness["tunReady"]:
+            msg = ("检测到多个 TUN 虚拟网卡冲突，已拒绝开启硬锁。"
+                   if readiness["tunCount"] > 1
+                   else "当前 TUN 虚拟网卡未在线，开启硬锁会直接断网，已拒绝开启。")
+            return self._response(False, False, readiness, msg, allow_lan=allow_lan)
+        if not readiness["proxyRootReady"]:
+            if self.proxy_mode == "shadowrocket":
+                msg = "Shadowrocket 模式暂不支持 root 代理内核核验，为防止断网已拒绝开启硬锁。"
+            elif readiness["hasNonRootCore"]:
+                msg = "当前代理内核以普通用户运行（非 root 服务模式），开启硬锁会阻断代理自身联网，已拒绝开启。"
+            else:
+                msg = "未检测到以 root 服务模式运行的代理内核，为防止断网已拒绝开启硬锁。"
+            return self._response(False, False, readiness, msg, allow_lan=allow_lan)
+        owner_start = ""
+        if owner_pid > 0:
+            ident = self.runner.pid_identity(owner_pid)
+            if ident is None or ident[0] != self.uid:
+                return self._response(False, False, readiness, "绑定的切换器进程无效，已拒绝开启硬锁。", allow_lan=allow_lan)
+            owner_start = ident[1]
+        rules = build_pf_rules(readiness["interfaces"], self.uid, allow_lan)
+        shell = self._elevated_on_script(rules, allow_lan, readiness["interfaces"], owner_pid, owner_start)
+        auth = self.runner.authorize(shell, "开启物理网卡硬锁需要管理员权限（随时可免密一键关闭，退出切换器或重启电脑自动解锁）")
+        if not auth["ok"] or "NIC_LOCK_ON_OK" not in auth["output"]:
+            msg = ("已取消管理员授权，物理网卡硬锁保持关闭。"
+                   if auth["cancelled"]
+                   else "未能加载物理网卡硬锁（授权期间 TUN 状态变化或内核校验未过），物理网卡未作修改。")
+            return self._response(False, False, readiness, msg, allow_lan=allow_lan)
+        st = self.status()
+        if not st["locked"]:
+            return self._response(False, False, readiness, "看守进程未能保持运行，硬锁已自动回滚关闭。", allow_lan=allow_lan)
+        return st
+
+    def _signal_stop_and_wait(self, keeper_pid=0, timeout_sec=3.0):
+        if self.control_dir.is_symlink() or self.stop_file.is_symlink():
+            return False
+        try:
+            fd = os.open(str(self.stop_file), os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+            os.close(fd)
+        except OSError:
+            return False
+        deadline = time.monotonic() + timeout_sec
+        while time.monotonic() < deadline:
+            state_gone = not os.path.lexists(str(self.state_file))
+            keeper_gone = keeper_pid <= 1 or not self._pid_alive(keeper_pid)
+            if state_gone and keeper_gone:
+                return True
+            time.sleep(0.05)
+        return not os.path.lexists(str(self.state_file)) and (keeper_pid <= 1 or not self._pid_alive(keeper_pid))
+
+    def disable(self):
+        readiness = self._environment_readiness()
+        try:
+            active = self._read_active_state()
+        except NICLockError:
+            return self.force_disable()
+        if active is None and not os.path.lexists(str(self.run_dir)):
+            return self._response(True, False, readiness, "物理网卡硬锁当前已是关闭状态。")
+        keeper_pid = int(active.get("keeperPid", 0)) if active else 0
+        if self._signal_stop_and_wait(keeper_pid=keeper_pid, timeout_sec=3.0):
+            return self._response(True, False, readiness, "物理网卡硬锁已关闭，物理网卡恢复正常通信。")
+        return self.force_disable()
+
+    def force_disable(self):
+        readiness = self._environment_readiness()
+        q_run = shlex.quote(str(self.run_dir))
+        q_stop = shlex.quote(str(self.stop_file))
+        q_state = shlex.quote(str(self.state_file))
+        q_pfctl = shlex.quote(PFCTL)
+        q_python = shlex.quote(PYTHON)
+        q_anchor = shlex.quote(ANCHOR)
+        lines = [
+            "PATH=/usr/bin:/bin:/usr/sbin:/sbin; export PATH",
+            "LC_ALL=C; LANG=C; export LC_ALL LANG",
+            "unset BASH_ENV ENV CDPATH",
+            "set -eu",
+            f"if [ -d {shlex.quote(str(self.control_dir))} ] && [ ! -L {q_stop} ]; then : > {q_stop} 2>/dev/null || true; /bin/sleep 0.25; fi",
+            "saved_token=''",
+            f"if [ -f {q_state} ] && [ ! -L {q_state} ]; then",
+            f"  meta=$({q_python} -I -S -B -c 'import json,os,stat,sys; p=sys.argv[1]; st=os.lstat(p); d=json.load(open(p)) if stat.S_ISREG(st.st_mode) and st.st_uid==0 else {{}}; print(int(d.get(\"keeperPid\",0)), str(d.get(\"token\",\"\")))' {q_state} 2>/dev/null || echo '0 ')",
+            '  kpid="${meta%% *}"',
+            '  saved_token="${meta#* }"',
+            '  case "$kpid" in ""|0|1|*[!0-9]*) ;; *) /bin/kill -TERM "$kpid" 2>/dev/null || true; /bin/sleep 0.2 ;; esac',
+            "fi",
+            f"{q_pfctl} -a {q_anchor} -F all >/dev/null 2>&1 || true",
+            'case "$saved_token" in ""|*[!0-9]*) ;; *) ' + f"{q_pfctl} -X \"$saved_token\" >/dev/null 2>&1 || true ;; esac",
+            f"/bin/rm -rf {q_run}",
+            "printf 'NIC_LOCK_OFF_OK\\n'",
+        ]
+        auth = self.runner.authorize("\n".join(lines) + "\n", "强制解除物理网卡硬锁需要管理员权限")
+        if not auth["ok"] or "NIC_LOCK_OFF_OK" not in auth["output"]:
+            msg = ("已取消管理员授权，未能强制清空物理网卡硬锁锚点。"
+                   if auth["cancelled"]
+                   else "强制解除物理网卡硬锁未完成，请重试或直接重启 Mac 自动恢复。")
+            return self._response(False, bool(self._safe_is_locked()), readiness, msg)
+        return self._response(True, False, readiness, "已强制清空物理网卡硬锁锚点，物理网卡恢复正常通信。")
+
+    def _safe_is_locked(self):
+        try:
+            return self._read_active_state() is not None
+        except NICLockError:
+            return True
+
+
+def nic_lock_main(args):
+    if len(args) < 2:
+        raise NICLockError("用法：nic-lock <status|on|off|force-off> [--allow-lan 0|1] [--owner-pid PID]")
+    proxy_mode, action, rest = args[0], args[1], args[2:]
+    if action not in ("status", "on", "off", "force-off"):
+        raise NICLockError("用法：nic-lock <status|on|off|force-off> [--allow-lan 0|1] [--owner-pid PID]")
+    allow_lan = True
+    owner_pid = 0
+    idx = 0
+    while idx < len(rest):
+        flag = rest[idx]
+        if action == "on" and flag == "--allow-lan" and idx + 1 < len(rest) and rest[idx + 1] in ("0", "1"):
+            allow_lan = rest[idx + 1] == "1"
+            idx += 2
+        elif action == "on" and flag == "--owner-pid" and idx + 1 < len(rest) and re.fullmatch(r"[0-9]{1,9}", rest[idx + 1]):
+            owner_pid = int(rest[idx + 1])
+            idx += 2
+        else:
+            raise NICLockError("参数无效。用法：nic-lock on [--allow-lan 0|1] [--owner-pid PID]")
+    backend = NICLock(Runner(), proxy_mode=proxy_mode)
+    if action == "status":
+        result = backend.status()
+    elif action == "on":
+        result = backend.enable(allow_lan=allow_lan, owner_pid=owner_pid)
+    elif action == "off":
+        result = backend.disable()
+    else:
+        result = backend.force_disable()
+    print(json.dumps(result, ensure_ascii=False))
+    return 0 if result.get("success", False) else 1
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(nic_lock_main(sys.argv[1:]))
+    except NICLockError as exc:
+        print(json.dumps({"schema": 1, "kind": "nic_lock", "success": False,
+                          "locked": False, "message": str(exc)}, ensure_ascii=False))
+        raise SystemExit(2)
+    except (OSError, ValueError, TypeError, KeyError):
+        print(json.dumps({"schema": 1, "kind": "nic_lock", "success": False,
+                          "locked": False, "message": "物理网卡硬锁状态读取或执行异常。"}, ensure_ascii=False))
+        raise SystemExit(1)
+PY_NIC_LOCK
+fi
+
 if [ "${1:-}" = "_support" ]; then
     shift
     exec "${CLAUDE_SWITCHER_PYTHON:-python3}" - "$@" <<'PY_SUPPORT'
@@ -2739,9 +3364,15 @@ case "${1:-}" in
             fi
         fi
         ;;
+    network-rebuild)
+        if [ "${2:-}" != "state" ] && [ -e /var/run/claude-switcher-nic-lock/state.json ]; then
+            echo '{"schema":1,"kind":"network_rebuild","success":false,"message":"物理网卡硬锁当前处于开启状态；请先关闭物理网卡硬锁，再执行 Mac 网络重建。"}'
+            exit 1
+        fi
+        ;;
 esac
 case "${1:-}" in
-    detect-client|guard-exit-ip|quit-desktop-helpers|get-tool-config|set-keep-paths|network-rebuild|get-clash-party-controller|set-clash-party-controller|get-ip-history) ;;  # 不初始化账号目录。
+    detect-client|guard-exit-ip|quit-desktop-helpers|get-tool-config|set-keep-paths|network-rebuild|nic-lock|get-clash-party-controller|set-clash-party-controller|get-ip-history) ;;  # 不初始化账号目录。
     *) mkdir -p "$BASE/accounts" ;;
 esac
 
@@ -4632,6 +5263,10 @@ set_client() {
         tag|clash-verge|clash-party|flclash|bettbox|shadowrocket|sing-box|clashx|surge|auto) ;;
         *) echo "FAIL:用法: claude-switch.sh set-client <tag|clash-verge|clash-party|flclash|bettbox|shadowrocket|sing-box|clashx|surge|auto>"; return 1 ;;
     esac
+    if [ -e /var/run/claude-switcher-nic-lock/state.json ] && [ "$mode" != "$PROXY_MODE" ]; then
+        echo "FAIL:物理网卡硬锁当前处于开启状态；切换代理客户端前请先关闭物理网卡硬锁，以免新客户端被阻断联网"
+        return 1
+    fi
     PROXY_MODE="$mode"
     save_runtime_config || { echo "FAIL:写入配置失败"; return 1; }
     if [ -n "${CLAUDE_SWITCHER_CORE:-}" ] && [ -f "$CLAUDE_SWITCHER_CORE" ] && [ -w "$CLAUDE_SWITCHER_CORE" ]; then
@@ -7083,6 +7718,7 @@ case "$operation" in
     set-check-config) "$0" _support config-set "${2:-}" ;;
     get-tool-config) "$0" _support tools-get "$COUNTRY_TARGET" "$TZ_TARGET" "$LOCALE_TARGET" "$PROXY_MODE" ;;
     get-ip-history) "$0" _support ip-history ;;
+    nic-lock) "$0" _nic-lock "$PROXY_MODE" "${@:2}" ;;
     set-keep-paths) "$0" _support keep-set "${2:-}" ;;
     write-merge-rules) write_merge_rules ;;  # 隐藏入口:供安装器调用,保证两处合并逻辑一致
     fingerprint) fingerprint ;;
@@ -7095,7 +7731,7 @@ if [ "$operation" != "checkdetail" ]; then
     rc=$dispatch_rc
 fi
 case "$operation" in
-    get-check-config|set-check-config|get-tool-config|get-ip-history|set-keep-paths|export-diagnostics|detect-client|guard-exit-ip|quit-desktop-helpers|network-rebuild|get-clash-party-controller|set-clash-party-controller) ;;
+    get-check-config|set-check-config|get-tool-config|get-ip-history|nic-lock|set-keep-paths|export-diagnostics|detect-client|guard-exit-ip|quit-desktop-helpers|network-rebuild|get-clash-party-controller|set-clash-party-controller) ;;
     *) log_result "$started_at" "$operation" "$rc" "$summary" ;;
 esac
 exit "$rc"

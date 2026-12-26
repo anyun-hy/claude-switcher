@@ -32,6 +32,7 @@ SCENARIOS = (
     "idle_auto_quit_resets_on_ui_interaction_and_frontmost_input",
     "idle_auto_quit_pauses_during_active_session_signals",
     "idle_auto_quit_guards_busy_timeout_cancel_and_wake",
+    "nic_lock_lifecycle_and_termination",
 )
 
 

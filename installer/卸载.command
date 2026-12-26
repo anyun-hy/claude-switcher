@@ -7,6 +7,12 @@ echo ""
 sudo launchctl bootout system/local.claude-bodyguard 2>/dev/null
 sudo launchctl bootout system/local.tz-watchdog 2>/dev/null
 sudo launchctl bootout system/local.claude-update 2>/dev/null
+if [ -d /var/run/claude-switcher-nic-lock ]; then
+    [ ! -L /var/run/claude-switcher-nic-lock/control/stop ] && : > /var/run/claude-switcher-nic-lock/control/stop 2>/dev/null || true
+    sleep 0.3
+fi
+sudo /sbin/pfctl -a com.apple/000.claude-switcher -F all >/dev/null 2>&1 || true
+sudo rm -rf /var/run/claude-switcher-nic-lock
 sudo rm -f /Library/LaunchDaemons/local.claude-bodyguard.plist /Library/LaunchDaemons/local.tz-watchdog.plist /Library/LaunchDaemons/local.claude-update.plist
 sudo rm -rf "/Library/Application Support/claude-switcher"
 launchctl bootout "gui/$(id -u)/local.claude-update" 2>/dev/null

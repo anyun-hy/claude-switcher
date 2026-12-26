@@ -966,6 +966,18 @@ struct NetworkRebuildPlan: Decodable {
     let pending: Bool
 }
 
+struct NICLockReport: Decodable, Equatable {
+    let schema: Int
+    let kind: String
+    let success: Bool
+    let locked: Bool
+    let allowLan: Bool?
+    let interfaces: [String]?
+    let proxyRootReady: Bool?
+    let tunReady: Bool?
+    let message: String
+}
+
 // 超时回调与 waitUntilExit 在不同队列上执行。
 private final class ProcessDeadline {
     private let lock = NSLock()
@@ -1057,6 +1069,12 @@ final class VM: ObservableObject {
     @Published private(set) var networkPlan: NetworkRebuildPlan?
     @Published private(set) var networkPending = false
     @Published private(set) var networkCanRollback = false
+    @Published private(set) var nicLockLocked = false
+    @Published var nicLockAllowLan = true
+    @Published private(set) var nicLockInterfaces: [String] = []
+    @Published private(set) var nicLockProxyRootReady = false
+    @Published private(set) var nicLockTunReady = false
+    @Published private(set) var isUnlockingNIC = false
     var terminalLauncher: ((String, @escaping (CoreResult) -> Void) -> Void)?
     @Published var activeNotice: NoticePage?
     @Published var showFingerprint = false
@@ -1088,6 +1106,7 @@ final class VM: ObservableObject {
     ]
 
     let core: String
+    let nicLockStatePath: String
     private let checkTimeout: TimeInterval
     private let operationTimeout: TimeInterval
     private let updateTimeout: TimeInterval
@@ -1105,6 +1124,7 @@ final class VM: ObservableObject {
     private(set) var idleAutoQuitMonitor: IdleAutoQuitMonitor!
 
     init(core: String = NSHomeDirectory() + "/.local/bin/claude-switch.sh",
+         nicLockStatePath: String = "/var/run/claude-switcher-nic-lock/state.json",
          checkTimeout: TimeInterval = 65, operationTimeout: TimeInterval = 180,
          updateTimeout: TimeInterval = 600, noticeDefaults: UserDefaults = .standard,
          desktopQuitRequest: (() -> Bool)? = nil,
@@ -1112,6 +1132,7 @@ final class VM: ObservableObject {
          nowProvider: @escaping () -> Date = Date.init,
          idlePollInterval: TimeInterval = 5.0) {
         self.core = core
+        self.nicLockStatePath = nicLockStatePath
         self.checkTimeout = checkTimeout
         self.operationTimeout = operationTimeout
         self.updateTimeout = updateTimeout
@@ -1132,6 +1153,7 @@ final class VM: ObservableObject {
             self?.syncIdleAutoQuitState()
         }
         syncIdleAutoQuitState()
+        syncNICLockFromDisk()
     }
 
     deinit {
@@ -1153,7 +1175,40 @@ final class VM: ObservableObject {
         idleAutoQuitMonitor.stop()
     }
 
-    var canQuit: Bool { !toolRunning && !switchRequested && !updating && !isQuittingClaudeDesktop && !isQuittingWithClaude && phase != .fixing && phase != .switching }
+    var canQuit: Bool { !toolRunning && !switchRequested && !updating && !isQuittingClaudeDesktop && !isQuittingWithClaude && !isUnlockingNIC && phase != .fixing && phase != .switching }
+
+    var hasActiveNICLock: Bool {
+        if nicLockLocked { return true }
+        return readDiskNICLockState() != nil
+    }
+
+    private func readDiskNICLockState() -> [String: Any]? {
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: nicLockStatePath, isDirectory: &isDir), !isDir.boolValue,
+              let attrs = try? FileManager.default.attributesOfItem(atPath: nicLockStatePath),
+              attrs[.type] as? FileAttributeType == .typeRegular,
+              let data = try? Data(contentsOf: URL(fileURLWithPath: nicLockStatePath)),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              obj["schema"] as? Int == 1, obj["locked"] as? Bool == true else {
+            return nil
+        }
+        if let keeperPid = (obj["keeperPid"] as? NSNumber)?.int32Value, keeperPid > 1 {
+            if kill(keeperPid, 0) != 0 && errno == ESRCH {
+                return nil
+            }
+        }
+        return obj
+    }
+
+    func syncNICLockFromDisk() {
+        if let disk = readDiskNICLockState() {
+            nicLockLocked = true
+            if let allow = disk["allowLan"] as? Bool { nicLockAllowLan = allow }
+            if let ifaces = disk["interfaces"] as? [String], !ifaces.isEmpty { nicLockInterfaces = ifaces }
+        } else {
+            nicLockLocked = false
+        }
+    }
 
     var statusBadge: (title: String, kind: StatusBadgeKind) {
         if networkPending { return ("待验收", .failed) }
@@ -1917,6 +1972,10 @@ final class VM: ObservableObject {
         guard !isBusy, !isSwitchingClient else { return }
         guard Self.clientChoices.contains(where: { $0.key == key }) else { return }
         guard key != currentClient else { return }
+        if hasActiveNICLock {
+            banner = "请先关闭物理网卡硬锁，再切换代理客户端（防止新客户端非 root 模式被断网）"
+            return
+        }
         guard coreAvailable() else { markCoreMissing(); return }
         isBusy = true
         isSwitchingClient = true
@@ -2244,6 +2303,95 @@ final class VM: ObservableObject {
         guard networkPending else { rejectTool("当前没有待验收的网络重建。"); return }
         tool(["network-rebuild", "validate"], timeout: nil, reaudit: true) { result in
             self.receiveNetworkResult(result)
+        }
+    }
+
+    private static func decodeNICLockReport(_ output: String) -> NICLockReport? {
+        guard let start = output.firstIndex(of: "{"),
+              let data = String(output[start...]).data(using: .utf8),
+              let report = try? JSONDecoder().decode(NICLockReport.self, from: data),
+              report.schema == 1, report.kind == "nic_lock" else {
+            return nil
+        }
+        return report
+    }
+
+    private func applyNICLockReport(_ report: NICLockReport, succeeded: Bool) {
+        nicLockLocked = report.locked
+        if let allowLan = report.allowLan { nicLockAllowLan = allowLan }
+        if let interfaces = report.interfaces { nicLockInterfaces = interfaces }
+        if let proxyRoot = report.proxyRootReady { nicLockProxyRootReady = proxyRoot }
+        if let tun = report.tunReady { nicLockTunReady = tun }
+        toolOutput = report.message
+        toolFailed = !succeeded || !report.success
+    }
+
+    func loadNICLockState() {
+        tool(["nic-lock", "status"]) { result in
+            guard let report = Self.decodeNICLockReport(result.output) else {
+                self.rejectTool("无法读取物理网卡硬锁状态，请确认核心脚本已更新。")
+                return
+            }
+            self.applyNICLockReport(report, succeeded: result.succeeded)
+        }
+    }
+
+    func enableNICLock() {
+        guard !isBusy, !checkingUpdate, !networkPending, coreAvailable() else { return }
+        let allowFlag = nicLockAllowLan ? "1" : "0"
+        let ownerPid = String(ProcessInfo.processInfo.processIdentifier)
+        tool(["nic-lock", "on", "--allow-lan", allowFlag, "--owner-pid", ownerPid], timeout: nil) { result in
+            guard let report = Self.decodeNICLockReport(result.output) else {
+                self.rejectTool("开启物理网卡硬锁未返回有效结果，物理网卡保持原状。")
+                return
+            }
+            self.applyNICLockReport(report, succeeded: result.succeeded)
+        }
+    }
+
+    func disableNICLock(force: Bool = false, completion: ((Bool, String) -> Void)? = nil) {
+        guard !isUnlockingNIC else { return }
+        guard coreAvailable() else {
+            let msg = "未找到核心脚本，请重启电脑自动恢复或确认核心脚本路径。"
+            rejectTool(msg)
+            completion?(false, msg)
+            return
+        }
+        hideAfterSwitch?.cancel()
+        isUnlockingNIC = true
+        let ownsToolPanel = !toolRunning
+        if ownsToolPanel {
+            toolRunning = true
+            toolFailed = false
+            toolOutput = force ? "正在请求管理员权限强制清空物理网卡硬锁…" : "正在免密关闭物理网卡硬锁…"
+        }
+        let subcommand = force ? "force-off" : "off"
+        run(["nic-lock", subcommand], timeout: force ? nil : 30) { result in
+            self.isUnlockingNIC = false
+            if ownsToolPanel { self.toolRunning = false }
+            if let report = Self.decodeNICLockReport(result.output) {
+                self.nicLockLocked = report.locked
+                if let allowLan = report.allowLan { self.nicLockAllowLan = allowLan }
+                if let interfaces = report.interfaces { self.nicLockInterfaces = interfaces }
+                if let proxyRoot = report.proxyRootReady { self.nicLockProxyRootReady = proxyRoot }
+                if let tun = report.tunReady { self.nicLockTunReady = tun }
+                if ownsToolPanel {
+                    self.toolOutput = report.message
+                    self.toolFailed = !result.succeeded || !report.success
+                }
+                let unlocked = result.succeeded && report.success && !report.locked
+                if unlocked { self.banner = "物理网卡硬锁已关闭" }
+                completion?(unlocked, report.message)
+            } else {
+                let diskStillLocked = self.readDiskNICLockState() != nil
+                self.nicLockLocked = diskStillLocked
+                let msg = result.output.isEmpty ? "关闭物理网卡硬锁未返回结果。" : result.output
+                if ownsToolPanel {
+                    self.toolOutput = msg
+                    self.toolFailed = !result.succeeded || diskStillLocked
+                }
+                completion?(result.succeeded && !diskStillLocked, msg)
+            }
         }
     }
 
@@ -3083,6 +3231,7 @@ struct ToolsView: View {
         ("snapshot", "加密账号快照", "externaldrive", "在不同设备之间迁移已归档的桌面账号。"),
         ("region", "地区设置", "globe.asia.australia", "更换国家节点后，重新锁定地区目标。"),
         ("proxy", "代理诊断", "network", "通过指定代理检查 Claude 网页与 API 的传输。"),
+        ("niclock", "物理网卡硬锁", "lock.shield", "内核级阻断非白名单进程直连物理网卡（默认关闭，随时可关）。"),
         ("rebuild", "Mac 网络重建", "arrow.triangle.2.circlepath", "分级刷新、复位或重建整台 Mac 的系统网络。"),
         ("browser", "隔离浏览器", "safari", "用独立的临时浏览器会话打开链接。"),
         ("keep", "跨账号保留", "doc.on.doc", "管理切换账号时共享的通用文件。"),
@@ -3090,7 +3239,7 @@ struct ToolsView: View {
     ]
 
     private enum Confirmation: String, Identifiable {
-        case region, policy, keep, networkApply, networkRollback
+        case region, policy, keep, networkApply, networkRollback, nicLockEnable
         var id: String { rawValue }
     }
 
@@ -3125,6 +3274,7 @@ struct ToolsView: View {
                             case "snapshot": snapshotSection
                             case "region": regionSection
                             case "proxy": proxySection
+                            case "niclock": nicLockSection
                             case "rebuild": networkSection
                             case "browser": browserSection
                             case "policy": policySection
@@ -3133,7 +3283,7 @@ struct ToolsView: View {
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(1)
-                        .disabled(vm.isBusy || vm.checkingUpdate || vm.coreMissing)
+                        .disabled(section != "niclock" && (vm.isBusy || vm.checkingUpdate || vm.coreMissing))
                     }
                     .onChange(of: vm.networkPlan?.token) { token in
                         if section == "rebuild", token != nil, !vm.networkPending {
@@ -3157,9 +3307,16 @@ struct ToolsView: View {
         .buttonStyle(ClaudeActionStyle())
         .tint(ClaudeTheme.terracottaDeep)
         .controlSize(.large)
-        .interactiveDismissDisabled(vm.toolRunning)
-        .onAppear { if section == "rebuild" { vm.loadNetworkState() } else { vm.loadTools() } }
-        .onChange(of: section) { if $0 == "rebuild" { vm.loadNetworkState() } }
+        .interactiveDismissDisabled(vm.toolRunning || vm.isUnlockingNIC)
+        .onAppear {
+            if section == "rebuild" { vm.loadNetworkState() }
+            else if section == "niclock" { vm.loadNICLockState() }
+            else { vm.loadTools() }
+        }
+        .onChange(of: section) {
+            if $0 == "rebuild" { vm.loadNetworkState() }
+            else if $0 == "niclock" { vm.loadNICLockState() }
+        }
         .onChange(of: vm.networkLevel) { _ in networkAcknowledged = false }
         .onDisappear { password = ""; repeatedPassword = ""; proxyAddress = "" }
         .alert(item: $pending) { action in
@@ -3186,6 +3343,10 @@ struct ToolsView: View {
                 return Alert(title: Text("保存跨账号保留列表？"),
                              message: Text("列出的文件将在以后切换账号时共享。请只保留通用配置，不要加入登录凭据、Cookie、设备标识或缓存。留空表示关闭。"),
                              primaryButton: .default(Text("保存列表")) { vm.saveKeepPaths() }, secondaryButton: .cancel())
+            case .nicLockEnable:
+                return Alert(title: Text("开启物理网卡硬锁？"),
+                             message: Text("将在 macOS 内核防火墙（pf）内存锚点中拦截非 root 普通软件直连物理网卡，0 毫秒防止代理掉线瞬间漏真实 IP。\n\n• 随时点击「立即关闭」即可免密秒关\n• 退出 Claude 切换器或重启电脑时 100% 自动解锁"),
+                             primaryButton: .default(Text("开启硬锁")) { vm.enableNICLock() }, secondaryButton: .cancel())
             }
         }
     }
@@ -3424,6 +3585,61 @@ struct ToolsView: View {
                     .font(.system(size: 12)).foregroundColor(color)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+
+    private var nicLockSection: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            ClaudeSurface(
+                title: vm.nicLockLocked ? "硬锁运行中 · 物理网卡已受内核保护" : "硬锁已关闭（默认不启用）",
+                subtitle: vm.nicLockInterfaces.isEmpty ? "物理网卡待识别" : "目标物理网卡：\(vm.nicLockInterfaces.joined(separator: ", "))"
+            ) {
+                HStack(spacing: 12) {
+                    Label(vm.nicLockLocked ? "已开启内核 pf 锚点拦截" : "当前未拦截物理网卡",
+                          systemImage: vm.nicLockLocked ? "lock.shield.fill" : "lock.open")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundColor(vm.nicLockLocked ? ClaudeTheme.success : ClaudeTheme.muted)
+                    Spacer()
+                    Button("刷新状态") { vm.loadNICLockState() }
+                        .disabled(vm.isBusy || vm.isUnlockingNIC || vm.coreMissing)
+                }
+                if vm.nicLockLocked || vm.hasActiveNICLock {
+                    HStack(spacing: 10) {
+                        Button("立即关闭物理网卡硬锁") { vm.disableNICLock(force: false) }
+                            .buttonStyle(ClaudeActionStyle(primary: true))
+                            .disabled(vm.isUnlockingNIC || vm.coreMissing)
+                        Button("管理员强制清空") { vm.disableNICLock(force: true) }
+                            .disabled(vm.isUnlockingNIC || vm.coreMissing)
+                    }
+                    description("关闭无需再次输入密码（约 0.2 秒生效）。当你退出 Claude 切换器、切换器异常闪退或重启 Mac 时，内核锁也会自动清空。")
+                } else {
+                    HStack(spacing: 16) {
+                        Label(vm.nicLockProxyRootReady ? "root 代理内核已就绪" : "需 root 服务模式代理内核",
+                              systemImage: vm.nicLockProxyRootReady ? "checkmark.circle.fill" : "exclamationmark.triangle")
+                            .font(.caption)
+                            .foregroundColor(vm.nicLockProxyRootReady ? ClaudeTheme.success : ClaudeTheme.warning)
+                        Label(vm.nicLockTunReady ? "TUN 虚拟网卡在线" : "需开启 TUN 虚拟网卡",
+                              systemImage: vm.nicLockTunReady ? "checkmark.circle.fill" : "exclamationmark.triangle")
+                            .font(.caption)
+                            .foregroundColor(vm.nicLockTunReady ? ClaudeTheme.success : ClaudeTheme.warning)
+                    }
+                    Toggle("放行局域网通信（路由器网关、本地设备与打印机）", isOn: $vm.nicLockAllowLan)
+                        .toggleStyle(.checkbox)
+                        .disabled(vm.isBusy || vm.isUnlockingNIC || vm.coreMissing)
+                    HStack(spacing: 10) {
+                        Button("开启物理网卡硬锁…") { pending = .nicLockEnable }
+                            .buttonStyle(ClaudeActionStyle(primary: true))
+                            .disabled(vm.isBusy || vm.checkingUpdate || vm.networkPending || vm.coreMissing
+                                      || !vm.nicLockProxyRootReady || !vm.nicLockTunReady)
+                        Button("管理员强制清空残留") { vm.disableNICLock(force: true) }
+                            .disabled(vm.isUnlockingNIC || vm.coreMissing)
+                    }
+                    description("仅放行 root 代理内核访问物理网卡，所有普通软件只能走 TUN 虚拟隧道；Claude 等应用无法探测到此系统内核规则，也不会修改代理自身配置。")
+                }
+            }
+            ClaudeSurface(title: "安全与恢复保障", subtitle: "三重解锁机制确保不会把电脑锁死") {
+                description("1. 随时一键免密关闭：开启后可在工具箱或顶部盾牌菜单随时一键关闭。\n2. 退出切换器必关锁：退出 Claude 切换器前自动解除并核验，即使切换器被强制结束也会在 0.2 秒内自动清空规则。\n3. 内存态不写死开机：不改动 /etc/pf.conf，重启电脑 100% 自动恢复原状。")
             }
         }
     }
@@ -4365,6 +4581,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func showMainWindow() {
+        vm.syncNICLockFromDisk()
         vm.prepareToShow()
         if mainWindow == nil {
             let style: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable]
@@ -4397,10 +4614,71 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return false
     }
 
+    var onTerminationReply: ((Bool) -> Void)?
+    var onTerminationUnlockFailed: ((String, @escaping () -> Void) -> Void)?
+
+    func dismissAllPresentedSheets() {
+        vm.activeNotice = nil
+        vm.showToolsSheet = false
+        vm.showSettingsSheet = false
+        vm.showUpdateSheet = false
+        vm.showFingerprint = false
+        vm.showIPHistory = false
+        vm.showAIPrompt = false
+        if let window = mainWindow, let sheet = window.attachedSheet {
+            window.endSheet(sheet)
+        }
+    }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        vm.canQuit ? .terminateNow : .terminateCancel
+        guard vm.canQuit else { return .terminateCancel }
+        guard vm.hasActiveNICLock else {
+            if vm.hasPresentedSheet || mainWindow?.attachedSheet != nil {
+                dismissAllPresentedSheets()
+            }
+            return .terminateNow
+        }
+        dismissAllPresentedSheets()
+        let reply: (Bool) -> Void = { [weak self] allow in
+            DispatchQueue.main.async {
+                if let handler = self?.onTerminationReply {
+                    handler(allow)
+                } else {
+                    sender.reply(toApplicationShouldTerminate: allow)
+                }
+            }
+        }
+        vm.disableNICLock(force: false) { [weak self] unlocked, message in
+            if unlocked {
+                reply(true)
+                return
+            }
+            guard let self = self else { reply(false); return }
+            let retryForce: () -> Void = {
+                self.vm.disableNICLock(force: true) { forcedUnlocked, _ in
+                    reply(forcedUnlocked)
+                }
+            }
+            if let prompt = self.onTerminationUnlockFailed {
+                prompt(message, retryForce)
+                return
+            }
+            NSApplication.shared.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.alertStyle = .critical
+            alert.messageText = "物理网卡硬锁尚未解除，已阻止退出"
+            alert.informativeText = "\(message)\n\n为确保退出切换器后物理网卡恢复正常联网，已暂停退出。是否请求管理员权限强制解除硬锁并退出？"
+            alert.addButton(withTitle: "强制解锁并退出")
+            alert.addButton(withTitle: "取消退出")
+            if alert.runModal() == .alertFirstButtonReturn {
+                retryForce()
+            } else {
+                reply(false)
+            }
+        }
+        return .terminateLater
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -4421,6 +4699,11 @@ struct MenuBarContent: View {
         Text("Claude 切换器")
         Text("当前账号：\(vm.current)")
         Text("最近检查：\(vm.lastCheckSummary)")
+        if vm.nicLockLocked {
+            Text("物理网卡硬锁：已开启")
+            Button("立即关闭物理网卡硬锁") { vm.disableNICLock(force: false) }
+                .disabled(vm.isUnlockingNIC)
+        }
         if !vm.idleAutoQuitStatusLine.isEmpty { Text(vm.idleAutoQuitStatusLine) }
         if !vm.lastAutoQuitSummary.isEmpty { Text(vm.lastAutoQuitSummary) }
         if vm.phase == .fixing { Text("正在修复…") }
@@ -4476,7 +4759,7 @@ struct MenuBarContent: View {
         Button("退出 Claude 切换器") { NSApplication.shared.terminate(nil) }
             .keyboardShortcut("q")
             .disabled(!vm.canQuit)
-            .onAppear { vm.refreshAccountStatus() }
+            .onAppear { vm.syncNICLockFromDisk(); vm.refreshAccountStatus() }
     }
 }
 

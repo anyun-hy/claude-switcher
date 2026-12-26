@@ -154,7 +154,7 @@ private final class Fixture {
           get-tool-config) cat "$root/tool-config"; result tool-config ;;
           get-ip-history) if [ -f "$root/ip-history" ]; then cat "$root/ip-history"; else echo '{"schema":1,"retentionDays":7,"totalChanges":0,"events":[]}'; fi; result ip-history ;;
           set-keep-paths) printf '%s' "$2" > "$root/saved-keep"; echo 'OK:已保存' ;;
-          cli-info|cli-current) echo 'current=A config=fixture'; result tools ;;
+          cli-info|cli-current) delay tools; echo 'current=A config=fixture'; result tools ;;
           cli) pwd > "$root/cli-pwd"; printf '%s' "$2" > "$root/cli-args" ;;
           quit-claude) delay quit-claude; if [ -f "$root/quit-claude-output" ]; then cat "$root/quit-claude-output"; else echo 'OK:已退出 Claude 桌面版与 Claude Code CLI'; fi; result quit-claude ;;
           snapshot-export|snapshot-import) cat > "$root/snapshot-input"; echo 'OK:快照操作完成' ;;
@@ -182,6 +182,38 @@ private final class Fixture {
                   echo 'current=A hasA=1 hasB=0' > "$root/status"
                 fi
                 result network-validate ;;
+              *) exit 2 ;;
+            esac ;;
+          nic-lock)
+            case "$2" in
+              status)
+                if [ -f "$root/nic-lock-status-output" ]; then cat "$root/nic-lock-status-output"
+                elif [ -f "$root/nic-lock-state.json" ]; then
+                  echo '{"schema":1,"kind":"nic_lock","success":true,"locked":true,"allowLan":true,"interfaces":["en0"],"proxyRootReady":true,"tunReady":true,"message":"物理网卡硬锁运行中"}'
+                else
+                  echo '{"schema":1,"kind":"nic_lock","success":true,"locked":false,"allowLan":true,"interfaces":["en0"],"proxyRootReady":true,"tunReady":true,"message":"物理网卡硬锁已关闭"}'
+                fi
+                result nic-lock-status ;;
+              on)
+                delay nic-lock-on
+                if [ -f "$root/nic-lock-on-output" ]; then cat "$root/nic-lock-on-output"; else
+                  printf '{"schema":1,"locked":true,"allowLan":true,"interfaces":["en0"],"keeperPid":%s}\n' "$$" > "$root/nic-lock-state.json"
+                  echo '{"schema":1,"kind":"nic_lock","success":true,"locked":true,"allowLan":true,"interfaces":["en0"],"proxyRootReady":true,"tunReady":true,"message":"物理网卡硬锁运行中"}'
+                fi
+                result nic-lock-on ;;
+              off)
+                delay nic-lock-off
+                if [ -f "$root/nic-lock-off-fail" ]; then
+                  echo '{"schema":1,"kind":"nic_lock","success":false,"locked":true,"message":"模拟免密解锁异常"}'
+                  exit 1
+                fi
+                rm -f "$root/nic-lock-state.json"
+                echo '{"schema":1,"kind":"nic_lock","success":true,"locked":false,"allowLan":true,"interfaces":["en0"],"proxyRootReady":true,"tunReady":true,"message":"物理网卡硬锁已关闭"}'
+                result nic-lock-off ;;
+              force-off)
+                rm -f "$root/nic-lock-state.json" "$root/nic-lock-off-fail"
+                echo '{"schema":1,"kind":"nic_lock","success":true,"locked":false,"allowLan":true,"interfaces":["en0"],"proxyRootReady":true,"tunReady":true,"message":"已强制清空物理网卡硬锁"}'
+                result nic-lock-force-off ;;
               *) exit 2 ;;
             esac ;;
           *) exit 2 ;;
@@ -226,7 +258,9 @@ private final class Fixture {
             activityProbe: ClaudeActivityProbing? = nil,
             nowProvider: @escaping () -> Date = Date.init,
             idlePollInterval: TimeInterval = 60) -> VM {
-        VM(core: core.path, checkTimeout: checkTimeout, operationTimeout: operationTimeout,
+        VM(core: core.path,
+           nicLockStatePath: root.appendingPathComponent("nic-lock-state.json").path,
+           checkTimeout: checkTimeout, operationTimeout: operationTimeout,
            noticeDefaults: noticeDefaults, activityProbe: activityProbe,
            nowProvider: nowProvider, idlePollInterval: idlePollInterval)
     }
@@ -553,7 +587,9 @@ struct MenuBarModelTests {
                         try f.idle(vm)
                     }
                 }
-                try expect(f.calls.dropFirst(before).allSatisfy { $0 == "get-tool-config" || $0 == "network-rebuild state" }, "浏览工具页面只能读取配置和状态")
+                try expect(f.calls.dropFirst(before).allSatisfy {
+                    $0 == "get-tool-config" || $0 == "network-rebuild state" || $0 == "nic-lock status"
+                }, "浏览工具页面只能读取配置和状态")
             case "dashboard_layout":
                 try f.write("client", "client=tag\n")
                 try f.write("client-probe", "configured=tag\nalive=1\ntun_count=1\nothers=none\nclaude_desktop=0,2\n")
@@ -1472,6 +1508,77 @@ struct MenuBarModelTests {
                     path: "/bin/zsh",
                     appBundlePrefix: "/Applications/Claude.app/"
                 ), "外部 Shell 工具进程应被判为外部工作子进程")
+            case "nic_lock_lifecycle_and_termination":
+                let vm = f.vm()
+                let delegate = AppDelegate(vm: vm)
+                let app = NSApplication.shared
+                try expect(!vm.nicLockLocked && !vm.hasActiveNICLock, "物理网卡硬锁默认必须关闭")
+                try expect(delegate.applicationShouldTerminate(app) == .terminateNow, "未开硬锁时应允许立即退出")
+
+                vm.loadNICLockState()
+                try f.idle(vm)
+                try expect(vm.nicLockProxyRootReady && vm.nicLockTunReady && vm.nicLockInterfaces == ["en0"],
+                           "应读取物理网卡与代理 root 就绪状态")
+
+                let myPID = ProcessInfo.processInfo.processIdentifier
+                vm.nicLockAllowLan = true
+                vm.enableNICLock()
+                try f.idle(vm)
+                try expect(vm.nicLockLocked && vm.hasActiveNICLock, "开启后应处于锁定状态")
+                try expect(f.calls.contains("nic-lock on --allow-lan 1 --owner-pid \(myPID)"),
+                           "开启硬锁必须绑定当前切换器进程 PID 作为崩溃自动解锁生命线")
+
+                let callsBeforeSetClient = f.calls.count
+                vm.setClient("flclash")
+                try expect(f.calls.count == callsBeforeSetClient && vm.banner.contains("请先关闭物理网卡硬锁"),
+                           "硬锁开启期间必须拒绝切换代理客户端，防止新客户端被锁断网")
+
+                try f.write("tools-delay", "0.25")
+                vm.inspectCLISlot()
+                try expect(vm.toolRunning && !vm.canQuit, "其他工具应处于执行中")
+                vm.disableNICLock()
+                try spin { !vm.isUnlockingNIC }
+                try expect(!vm.nicLockLocked && vm.toolRunning, "并发关闭硬锁不应提前清空其他运行中工具的保护锁")
+                try f.idle(vm)
+                try expect(!vm.toolRunning && vm.canQuit, "其他工具结束后应正常解除保护锁")
+
+                try f.write("network-state", "{\"schema\":1,\"kind\":\"network_rebuild\",\"pending\":true,\"canRollback\":false}")
+                vm.loadNetworkState()
+                try f.idle(vm)
+                try expect(vm.networkPending, "应进入网络重建锁定态")
+                vm.disableNICLock()
+                try spin { !vm.isUnlockingNIC }
+                try expect(!vm.nicLockLocked && !vm.hasActiveNICLock, "任何状态下都必须能随时关闭物理网卡硬锁")
+
+                try f.write("network-state", "{\"schema\":1,\"kind\":\"network_rebuild\",\"pending\":false,\"canRollback\":false}")
+                vm.loadNetworkState()
+                try f.idle(vm)
+                vm.enableNICLock()
+                try f.idle(vm)
+                vm.showToolsSheet = true
+                try expect(vm.hasPresentedSheet, "模拟工具箱弹窗打开中")
+                var terminationReplies: [Bool] = []
+                delegate.onTerminationReply = { allow in terminationReplies.append(allow) }
+                let reply1 = delegate.applicationShouldTerminate(app)
+                try expect(reply1 == .terminateLater && !vm.hasPresentedSheet,
+                           "硬锁开启时即使工具箱弹窗正开着，退出切换器也必须先收起弹窗并暂缓退出执行关锁")
+                try spin { !terminationReplies.isEmpty }
+                try expect(terminationReplies == [true] && !vm.nicLockLocked && !vm.hasActiveNICLock,
+                           "退出切换器前必须自动关闭硬锁并确认清空后放行退出")
+
+                try f.write("nic-lock-state.json", "{\"schema\":1,\"locked\":true,\"allowLan\":true,\"interfaces\":[\"en0\"],\"keeperPid\":\(myPID)}\n")
+                try f.write("nic-lock-off-fail", "1")
+                terminationReplies.removeAll()
+                var forceRetryAction: (() -> Void)?
+                delegate.onTerminationUnlockFailed = { _, retry in forceRetryAction = retry }
+                let reply2 = delegate.applicationShouldTerminate(app)
+                try expect(reply2 == .terminateLater, "磁盘检测到硬锁开启时退出也必须拦截")
+                try spin { forceRetryAction != nil }
+                try expect(terminationReplies.isEmpty && vm.hasActiveNICLock, "解锁未确认成功前绝不能放行退出切换器")
+                forceRetryAction?()
+                try spin { !terminationReplies.isEmpty }
+                try expect(terminationReplies == [true] && !vm.nicLockLocked && !vm.hasActiveNICLock,
+                           "用户确认强制解锁后应清空硬锁并放行退出")
             default:
                 throw TestFailure(description: "未知测试场景：\(name)")
             }
